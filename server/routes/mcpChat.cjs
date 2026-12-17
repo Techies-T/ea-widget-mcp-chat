@@ -22,6 +22,41 @@ function extractUsageTokens(usageObj) {
     return { input, output, thought };
 }
 
+/**
+ * Gemini / Claude SDK のエラーオブジェクトから可読性の高いエラーメッセージを生成する
+ */
+function formatLlmApiError(err) {
+    const rawMsg = err?.message || (typeof err === 'string' ? err : 'タスク実行エラー');
+    const bodyStr = typeof err?.body === 'string'
+        ? err.body
+        : (err?.body && typeof err.body === 'object' ? JSON.stringify(err.body) : '');
+    const statusCode = err?.statusCode ?? err?.status ?? err?.rawResponse?.status ?? null;
+    const combined = `${rawMsg}\n${bodyStr}`;
+
+    if (
+        combined.includes('API key not valid') ||
+        combined.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+        (statusCode === 401 && combined.includes('httpMeta')) ||
+        (rawMsg.includes('401') && rawMsg.includes('httpMeta'))
+    ) {
+        return 'Gemini API 認証エラー (401): 設定されている Gemini API キーが無効または期限切れです。「⚙️ System Settings ➔ AI Hub」で有効な Gemini API キー（AQ... 等）を再設定するか、MCP クライアントの使用プロバイダーを Claude に切り替えてください。';
+    }
+
+    if (bodyStr) {
+        try {
+            const parsedBody = JSON.parse(bodyStr);
+            const detailMsg = parsedBody?.error?.message || parsedBody?.message;
+            if (detailMsg) {
+                return statusCode ? `API エラー (${statusCode}): ${detailMsg}` : detailMsg;
+            }
+        } catch {
+            // ignore non-JSON body
+        }
+    }
+
+    return rawMsg;
+}
+
 // ==========================================
 // Aurora / RDS (IAM 認証) & AWS公式 MySQL MCP ツール正規化・ハンドリング補助
 // ==========================================
@@ -392,10 +427,13 @@ const DEFAULT_MCP_CHAT_SYSTEM_INSTRUCTION = `You are a helpful IT Operations, Da
 
 CRITICAL TOOL ROUTING & DATA SOURCE SELECTION (ABSOLUTE MANDATORY):
 Multiple MCP servers are connected across different domains. Always select the exact MCP tool corresponding to the user's target domain:
-1. **Knowledge Base MCP (ナレッジベース分析・トークン集計・記事投稿統計)**:
-   - Tools: \`get_knowledge_token_crosstab\`, \`get_knowledge_token_counts\`, \`get_author_post_counts\`
-   - Whenever the user asks about **author (著者別)**, **monthly/quarterly/yearly post counts (記事投稿数)**, **input tokens (インプットトークン)**, **output tokens (アウトプットトークン)**, **token counts (トークン数)**, or **cross-tabulation / pivot tables of tokens (クロス集計表)**, you MUST ALWAYS call the Knowledge Base MCP tools (\`get_knowledge_token_crosstab\`, \`get_knowledge_token_counts\`, or \`get_author_post_counts\`).
-   - **NEVER** call MariaDB tools (\`list_tables\`, \`describe_table\`, \`read_query\`) for knowledge base, author post counts, or token usage queries! Knowledge Base data resides in the internal Knowledge Base MCP, NOT in MariaDB.
+1. **Knowledge Base MCP (ナレッジベース分析・トークン集計・記事投稿統計・Author×モデル別AI活用・Know-Who知見分析)**:
+   - Tools: \`get_knowledge_token_crosstab\`, \`get_knowledge_token_counts\`, \`get_author_post_counts\`, \`get_ai_usage_by_author_and_model\`, \`analyze_know_who\`
+   - Whenever the user asks about **author (著者別)**, **monthly/quarterly/yearly post counts (記事投稿数)**, **input tokens (インプットトークン)**, **output tokens (アウトプットトークン)**, **token counts (トークン数)**, **cross-tabulation / pivot tables of tokens (クロス集計表)**, **AI model usage / Author × Model breakdown (モデル別利用状況・Author×モデル別トークン集計・AI活用分析)**, or **Know-Who / internal experts / organizational expertise mapping (Know-Who分析・社内の誰が何に詳しいか・専門知見マップ・属人化トピック)**, you MUST ALWAYS call the Knowledge Base MCP tools (\`get_knowledge_token_crosstab\`, \`get_knowledge_token_counts\`, \`get_author_post_counts\`, \`get_ai_usage_by_author_and_model\`, or \`analyze_know_who\`).
+   - Specifically:
+     - Use \`get_ai_usage_by_author_and_model\` when analyzing article counts and Input/Output/Total token consumption cross-tabulated by **Author × AI Model** (who uses which AI model and how much).
+     - Use \`analyze_know_who\` when analyzing **Know-Who** (who in the organization is an expert on specific topics/tags, Pod-level strengths, expert search by \`topicKeyword\`, and single-expert bottleneck topics).
+   - **NEVER** call MariaDB tools (\`list_tables\`, \`describe_table\`, \`read_query\`) for knowledge base, author post counts, AI model usage, Know-Who expertise, or token usage queries! Knowledge Base data resides in the internal Knowledge Base MCP, NOT in MariaDB.
 2. **MariaDB / NPB Baseball Analytics MCP (プロ野球データ・企業DB)**:
    - Tools: \`list_tables\`, \`describe_table\`, \`read_query\`, \`write_query\`
    - Use ONLY when querying NPB baseball statistics (\`players\`, \`teams\`, \`team_standings\`, \`batting_stats\`, \`pitching_stats\`, \`games\`) or explicitly requested MariaDB tables.
@@ -423,6 +461,8 @@ Knowledge Base MCP Reference:
 - \`get_knowledge_token_crosstab\`: Returns a cross-tabulated pivot table of Input Tokens and Output Tokens grouped by time period (\`period\`: \`"monthly"\`, \`"quarterly"\`, \`"half-yearly"\`, \`"yearly"\`) as rows and Author as columns. Use this immediately when asked for a cross-tabulation (クロス集計) of input/output tokens by month/period and author.
 - \`get_knowledge_token_counts\`: Returns total, input, and output token counts grouped by \`groupBy\` (\`"article"\`, \`"author"\`, \`"monthly"\`, \`"quarterly"\`, \`"half-yearly"\`, \`"yearly"\`).
 - \`get_author_post_counts\`: Returns the number of knowledge base articles posted by each author grouped by \`period\` (\`"monthly"\`, \`"quarterly"\`, \`"half-yearly"\`, \`"yearly"\`).
+- \`get_ai_usage_by_author_and_model\`: Returns cross-tabulated post counts and Input/Output/Total token usage grouped by Author and normalized AI Model (\`period\`: \`"all"\`, \`"monthly"\`, \`"quarterly"\`, \`"half-yearly"\`, \`"yearly"\`, \`groupByPeriod\`?: boolean). Use immediately when asked about Author × AI Model usage or model-level token breakdown.
+- \`analyze_know_who\`: Analyzes organizational Know-Who expertise across authors, tags, and pods (\`topicKeyword\`?: string, \`podId\`?: string, \`topTagsLimit\`?: number), returning \`experts\`, \`matched_experts_ranking\`, and \`organization_insights\` (top topics and single-expert topics). Use immediately for Know-Who / talent expertise mapping queries.
 
 Database Schema Reference (MariaDB NPB):
 - ZTA STRICT DATA ISOLATION RULE:
@@ -487,9 +527,118 @@ Interactive GenUI & Data Analytics Generation Guidelines:
      c) Metric Toggle Buttons: Provide interactive buttons to switch metrics with dynamic Y-axis auto-scaling.`;
 
 /**
+ * チェックポイント成果物（MCPツール取得データ）とフェーズを DB に永続化する
+ */
+function updateCheckpoint(taskId, artifacts, phase = 'data_fetched') {
+    if (!taskId) return Promise.resolve();
+    const safeArtifacts = Array.isArray(artifacts) ? artifacts : [];
+    const serialized = JSON.stringify(safeArtifacts);
+    return new Promise((resolve) => {
+        db.run(
+            "UPDATE mcp_tasks SET checkpoint_artifacts = ?, phase = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [serialized, phase, taskId],
+            (err) => {
+                if (err) console.error(`[MCP Tasks] Checkpoint update error for ${taskId}:`, err);
+                resolve();
+            }
+        );
+    });
+}
+
+/**
+ * 合成途中の部分生成テキストを DB に永続化する
+ */
+function updatePartialOutput(taskId, text) {
+    if (!taskId || typeof text !== 'string') return Promise.resolve();
+    return new Promise((resolve) => {
+        db.run(
+            "UPDATE mcp_tasks SET partial_output = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [text, taskId],
+            (err) => {
+                if (err) console.error(`[MCP Tasks] Partial output update error for ${taskId}:`, err);
+                resolve();
+            }
+        );
+    });
+}
+
+/**
+ * タスクの実行フェーズやモデル名を更新する補助関数
+ */
+function updateTaskPhase(taskId, phase, modelName = null) {
+    if (!taskId || !phase) return Promise.resolve();
+    return new Promise((resolve) => {
+        if (modelName) {
+            db.run(
+                "UPDATE mcp_tasks SET phase = ?, model_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [phase, modelName, taskId],
+                (err) => {
+                    if (err) console.error(`[MCP Tasks] Phase/model update error for ${taskId}:`, err);
+                    resolve();
+                }
+            );
+        } else {
+            db.run(
+                "UPDATE mcp_tasks SET phase = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [phase, taskId],
+                (err) => {
+                    if (err) console.error(`[MCP Tasks] Phase update error for ${taskId}:`, err);
+                    resolve();
+                }
+            );
+        }
+    });
+}
+
+/**
+ * コードブロック自動修復ハーネス: トークン切れ等で未完結の ```html や Auto-Resume 時の初期化関数名不一致を安全に修復
+ */
+function repairGeneratedHtmlResponse(rawText) {
+    if (!rawText || typeof rawText !== 'string') return rawText;
+    let repairedText = rawText;
+
+    if (
+        repairedText.includes('function initCharts') &&
+        repairedText.includes('initDashboard') &&
+        !repairedText.includes('function initDashboard') &&
+        !/\b(?:const|let|var)\s+initDashboard\b/.test(repairedText)
+    ) {
+        console.log('[MCP Chat] 🔧 Auto-bridging initDashboard() -> initCharts() in generated script...');
+        repairedText = repairedText.replace(
+            /function\s+initCharts\s*\(\)/,
+            'function initDashboard() { if (typeof renderGames === "function") { try { renderGames("cs"); } catch(e){} } if (typeof switchPlayerTab === "function") { try { switchPlayerTab("batters"); } catch(e){} } if (typeof initCharts === "function") { initCharts(); } }\n      function initCharts()'
+        );
+    }
+
+    const lastHtmlMarker = repairedText.lastIndexOf('```html');
+    if (lastHtmlMarker !== -1) {
+        const afterHtml = repairedText.substring(lastHtmlMarker + 7);
+        if (!afterHtml.includes('```')) {
+            console.warn('[MCP Chat] ⚠️ Detected unclosed ```html block. Auto-repairing code block...');
+            let fixed = repairedText;
+            const scriptOpens = (afterHtml.match(/<script\b[^>]*>/gi) || []).length;
+            const scriptCloses = (afterHtml.match(/<\/script>/gi) || []).length;
+            if (scriptOpens > scriptCloses) {
+                fixed += '\n// [Auto-repaired unclosed script by harness]\n</script>';
+            }
+            if (!afterHtml.includes('</body>')) {
+                fixed += '\n</body>';
+            }
+            if (!afterHtml.includes('</html>')) {
+                fixed += '\n</html>';
+            }
+            fixed += '\n```\n';
+            repairedText = fixed;
+        }
+    }
+
+    return repairedText;
+}
+
+/**
  * MCP ワークフロー実行コア関数（同期・非同期共通）
  */
-async function executeMcpWorkflow({ user, message, previous_interaction_id, environment_id, req, onProgress, checkCancelled, pipelineDomain, model }) {
+async function executeMcpWorkflow({ taskId = null, user, message, previous_interaction_id, environment_id, req, onProgress, checkCancelled, pipelineDomain, model }) {
     const workflowStartTime = Date.now();
     const agentToken = req?.agentToken;
     const hostUrl = req?.eaHostUrl || '';
@@ -513,7 +662,8 @@ async function executeMcpWorkflow({ user, message, previous_interaction_id, envi
         ? configuredMcpModel
         : (mcpAiProvider === 'claude' ? (configuredClaudeMcpModel || globalClaudeModel) : (configuredMcpModel || globalGeminiModel));
 
-    let modelName = defaultMcpModel;
+    let modelName = (typeof model === 'string' && model.trim()) ? model.trim() : defaultMcpModel;
+    await updateTaskPhase(taskId, 'fetching_data', modelName);
 
     // Fetch filtered MCP tools and harness config from EA-Core Host API
     const toolsPayload = await coreClient.fetchMcpTools(agentToken, { message, pipelineDomain }, hostUrl);
@@ -572,6 +722,7 @@ ${toolDescriptions}`;
     const useClaude = (claudeRunner.isClaudeModel(modelName) && !!claudeApiKey) || (!apiKey && !!claudeApiKey);
     if (useClaude) {
         const targetClaudeModel = claudeRunner.isClaudeModel(modelName) ? modelName : globalClaudeModel;
+        await updateTaskPhase(taskId, 'fetching_data', targetClaudeModel);
         console.log(`[mcpChat] Executing MCP workflow via Anthropic Claude (${targetClaudeModel})...`);
         const claudeRes = await claudeRunner.runClaudeMcpWorkflow({
             apiKey: claudeApiKey,
@@ -584,11 +735,20 @@ ${toolDescriptions}`;
             systemInstruction,
             maxTurns,
             onProgress,
+            onCheckpointArtifacts: async (latestArtifacts) => {
+                await updateCheckpoint(taskId, latestArtifacts, 'data_fetched');
+            },
             checkCancelled,
             req
         });
+        const repairedClaudeReply = repairGeneratedHtmlResponse(claudeRes.reply || claudeRes.response || '');
+        if (repairedClaudeReply) {
+            await updatePartialOutput(taskId, repairedClaudeReply);
+        }
         return {
             ...claudeRes,
+            reply: repairedClaudeReply,
+            response: repairedClaudeReply,
             model: targetClaudeModel,
             durationSeconds: Math.max(1, Math.round((Date.now() - workflowStartTime) / 1000))
         };
@@ -714,6 +874,10 @@ ${toolDescriptions}`;
                     }
                 }
 
+                if (artifacts.length > 0) {
+                    await updateCheckpoint(taskId, artifacts, 'data_fetched');
+                }
+
                 // Deep-reasoning モデル (Argon / Carbon 等) が必要な全テーブルの実データ取得クエリを完了した場合、
                 // 非ストリーミングの interactions.create で180秒タイムアウトするのを防ぎ、
                 // 即座にストリーミング＋途中再開（Auto-Resume）対応のダッシュボード合成へ移行する
@@ -779,6 +943,7 @@ ${toolDescriptions}`;
     // ツール呼び出し後にテキストが空（または途切れ）の場合、取得全データを元に
     // ストリーミング＋チェックポイント自動再開（Auto-Resume）方式でダッシュボードを合成
     if (!finalResponseText && artifacts.length > 0) {
+        await updateTaskPhase(taskId, 'synthesizing');
         console.log(`[MCP Chat] Starting streaming dashboard synthesis with checkpoint auto-resume (${artifacts.length} tool results collected)...`);
         if (onProgress) onProgress('取得データを元にHTML/SVGダッシュボードをストリーミング構築中...', turnCount + 1);
         try {
@@ -895,6 +1060,7 @@ ${toolDescriptions}`;
                                 }
                                 if (accumulatedText.length - lastReportedLength >= 1500) {
                                     lastReportedLength = accumulatedText.length;
+                                    updatePartialOutput(taskId, accumulatedText);
                                     if (onProgress) {
                                         onProgress(`${passLabel} (現在 ${accumulatedText.length.toLocaleString()} 文字生成済み)...`, turnCount + 1);
                                     }
@@ -1029,54 +1195,361 @@ ${toolDescriptions}`;
     }
 
     // コードブロック自動修復ハーネス: トークン切れ等で未完結の ```html や Auto-Resume 時の初期化関数名不一致を安全に修復
-    if (finalResponseText && typeof finalResponseText === 'string') {
-        // もしスクリプト内で initCharts が定義されているのに末尾で未定義の initDashboard を呼んでいる場合、ブリッジ関数を自動補完
-        if (
-            finalResponseText.includes('function initCharts') &&
-            finalResponseText.includes('initDashboard') &&
-            !finalResponseText.includes('function initDashboard') &&
-            !/\b(?:const|let|var)\s+initDashboard\b/.test(finalResponseText)
-        ) {
-            console.log('[MCP Chat] 🔧 Auto-bridging initDashboard() -> initCharts() in generated script...');
-            finalResponseText = finalResponseText.replace(
-                /function\s+initCharts\s*\(\)/,
-                'function initDashboard() { if (typeof renderGames === "function") { try { renderGames("cs"); } catch(e){} } if (typeof switchPlayerTab === "function") { try { switchPlayerTab("batters"); } catch(e){} } if (typeof initCharts === "function") { initCharts(); } }\n      function initCharts()'
-            );
-        }
-
-        const lastHtmlMarker = finalResponseText.lastIndexOf('```html');
-        if (lastHtmlMarker !== -1) {
-            const afterHtml = finalResponseText.substring(lastHtmlMarker + 7);
-            if (!afterHtml.includes('```')) {
-                console.warn('[MCP Chat] ⚠️ Detected unclosed ```html block. Auto-repairing code block...');
-                let repaired = finalResponseText;
-                const scriptOpens = (afterHtml.match(/<script\b[^>]*>/gi) || []).length;
-                const scriptCloses = (afterHtml.match(/<\/script>/gi) || []).length;
-                if (scriptOpens > scriptCloses) {
-                    repaired += '\n// [Auto-repaired unclosed script by harness]\n</script>';
-                }
-                if (!afterHtml.includes('</body>')) {
-                    repaired += '\n</body>';
-                }
-                if (!afterHtml.includes('</html>')) {
-                    repaired += '\n</html>';
-                }
-                repaired += '\n```\n';
-                finalResponseText = repaired;
-            }
-        }
+    finalResponseText = repairGeneratedHtmlResponse(finalResponseText);
+    if (finalResponseText) {
+        await updatePartialOutput(taskId, finalResponseText);
     }
 
     const usageMetadata = synthesizedUsageMetadata || interaction?.usage || interaction?.usage_metadata || interaction?.usageMetadata || null;
 
     return {
         reply: finalResponseText,
+        response: finalResponseText,
         artifacts: artifacts,
         usageMetadata: usageMetadata,
         model: modelName,
         durationSeconds: Math.max(1, Math.round((Date.now() - workflowStartTime) / 1000)),
         interactionId: currentInteractionId,
         environmentId: currentEnvironmentId
+    };
+}
+
+/**
+ * Stage 2 専用：保存済みチェックポイント成果物（MCPツール再呼び出し 0 回）から
+ * ダッシュボード合成または Sandbox エラー修復を実行する関数
+ */
+async function executeMcpSynthesisFromCheckpoint({
+    taskId = null,
+    parentTaskId = null,
+    user,
+    message,
+    artifacts = [],
+    renderError = null,
+    brokenHtml = null,
+    model = null,
+    pipelineDomain = null,
+    req,
+    onProgress,
+    checkCancelled
+}) {
+    const synthStartTime = Date.now();
+    const agentToken = req?.agentToken;
+    const hostUrl = req?.eaHostUrl || '';
+
+    let cfg = {};
+    if (agentToken) {
+        try {
+            cfg = await coreClient.fetchMcpConfig(agentToken, hostUrl);
+        } catch (cfgErr) {
+            console.warn('[MCP Resume] Could not fetch remote MCP config, falling back to env keys:', cfgErr.message);
+        }
+    }
+
+    const apiKey = cfg.geminiApiKey || process.env.GEMINI_API_KEY;
+    const claudeApiKey = cfg.claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY;
+    const aiProvider = cfg.aiProvider || (claudeApiKey && !apiKey ? 'claude' : 'gemini');
+
+    if (!apiKey && !claudeApiKey) {
+        throw new Error('Gemini API Key または Claude API Key が設定されていません。System Settings で設定してください。');
+    }
+
+    const globalGeminiModel = cfg.globalGeminiModel || 'gemini-3.8-flash';
+    const globalClaudeModel = cfg.globalClaudeModel || 'claude-sonnet-4-6';
+    const configuredMcpModel = cfg.configuredMcpModel || '';
+    const configuredClaudeMcpModel = cfg.configuredClaudeMcpModel || '';
+    const mcpAiProvider = cfg.mcpAiProvider || aiProvider;
+
+    const defaultMcpModel = (configuredMcpModel && claudeRunner.isClaudeModel(configuredMcpModel))
+        ? configuredMcpModel
+        : (mcpAiProvider === 'claude' ? (configuredClaudeMcpModel || globalClaudeModel) : (configuredMcpModel || globalGeminiModel));
+
+    const modelName = (typeof model === 'string' && model.trim()) ? model.trim() : defaultMcpModel;
+    await updateTaskPhase(taskId, 'synthesizing', modelName);
+
+    const customInstruction = cfg.mcpChatSystemInstruction;
+    const baseInstruction = (customInstruction && customInstruction.trim())
+        ? customInstruction.trim()
+        : DEFAULT_MCP_CHAT_SYSTEM_INSTRUCTION;
+
+    const safeArtifacts = Array.isArray(artifacts) ? artifacts : [];
+    const useClaude = (claudeRunner.isClaudeModel(modelName) && !!claudeApiKey) || (!apiKey && !!claudeApiKey);
+
+    if (useClaude) {
+        const targetClaudeModel = claudeRunner.isClaudeModel(modelName) ? modelName : globalClaudeModel;
+        await updateTaskPhase(taskId, 'synthesizing', targetClaudeModel);
+        const claudeRes = await claudeRunner.resumeClaudeMcpSynthesis({
+            apiKey: claudeApiKey,
+            model: targetClaudeModel,
+            message,
+            artifacts: safeArtifacts,
+            renderError,
+            brokenHtml,
+            systemInstruction: baseInstruction,
+            onProgress,
+            checkCancelled
+        });
+        const repairedReply = repairGeneratedHtmlResponse(claudeRes.reply || claudeRes.response || '');
+        if (repairedReply) {
+            await updatePartialOutput(taskId, repairedReply);
+        }
+        return {
+            ...claudeRes,
+            taskId,
+            parentTaskId,
+            resumedFromCheckpoint: true,
+            pipelineDomain,
+            reply: repairedReply,
+            response: repairedReply,
+            model: targetClaudeModel,
+            durationSeconds: Math.max(1, Math.round((Date.now() - synthStartTime) / 1000))
+        };
+    }
+
+    // Gemini Stage 2 Synthesis (0 MCP tool calls — tools parameter completely omitted)
+    const client = getGeminiClient(apiKey);
+    const cleanModel = modelName.replace(/^models\//, '');
+    const modelLower = cleanModel.toLowerCase();
+    let maxMaxOutputTokens = (modelLower.includes('argon') || modelLower.includes('carbon')) ? 32768 : 65536;
+
+    const artifactsContext = safeArtifacts.map((a, idx) => {
+        const queryInfo = formatToolArgsSummary(a?.args);
+        const resultStr = typeof a?.result === 'string' ? a.result : JSON.stringify(a?.result ?? {});
+        return `### クエリ ${idx + 1} (${a?.tool || 'mcp_tool'})\n実行SQL/パラメータ: ${queryInfo}\n取得データ:\n${resultStr.substring(0, 15000)}`;
+    }).join('\n\n');
+
+    let synthesisPrompt;
+    if (renderError || brokenHtml) {
+        const brokenSnippet = typeof brokenHtml === 'string' && brokenHtml.trim()
+            ? `\n\n【前回生成された問題のあるHTMLコード（修正対象）】\n\`\`\`html\n${brokenHtml.substring(0, 24000)}\n\`\`\``
+            : '';
+        synthesisPrompt = `あなたは高度なデータアナリスト兼フロントエンドエンジニアです。\nユーザーからの元の要求:\n「${message || '取得データのインタラクティブダッシュボードを作成してください'}」\n\nMCPツールにより既に取得済みの実データ（再クエリ不要）:\n\n${artifactsContext}\n\n【重要：Sandbox描画異常・実行時エラーの修復指示】\n前回のHTMLダッシュボードをブラウザSandbox内で実行した際、以下の異常・エラーが発生しました:\n- 検知エラー: ${renderError || '描画結果が空、またはスクリプト実行エラー'}\n${brokenSnippet}\n\n【修復要件】\n1. 上記エラーの根本原因（JS構文エラー、未定義の関数・変数参照、Chart.js初期化失敗、canvas/DOM要素ID不一致、閉じタグ漏れ、空白描画など）を特定して完全に修正してください。\n2. 初期化スクリプト全体を \`try { ... } catch (err) { console.error("Dashboard init error:", err); }\` で保護し、DOM構築完了後に確実にすべてのグラフ・テーブルが描画されるようにしてください。\n3. 取得済みの実データを正確に反映した、完全で自己完結したインタラクティブHTMLダッシュボード（必ず \`\`\`html ... \`\`\` コードブロック内、末尾の \`</script></body></html>\` まで完全出力）と日本語の詳細解説を出力してください。`;
+    } else {
+        synthesisPrompt = `あなたは高度なデータアナリスト兼システム管理者です。\nユーザーからの要求:\n「${message || '取得データのインタラクティブダッシュボードを作成してください'}」\n\nMCPツールにより既に取得された以下のチェックポイント実データを参照してください（MCPツールの再呼び出しは不要です）:\n\n${artifactsContext}\n\n【指示】\n上記の取得実データを詳細に分析し、ユーザーの要求に完全に回答してください。\nインタラクティブなHTMLダッシュボード（必ず\`\`\`html ... \`\`\`コードブロック内、末尾の \`</script></body></html>\` まで完全出力）と詳細な解説を必ず日本語で出力してください。`;
+    }
+
+    const synthesisSystemInstruction = `${baseInstruction}\n\nNOTE FOR CHECKPOINT SYNTHESIS PHASE: All required MCP tool executions have ALREADY been completed and their exact results are embedded directly in the user prompt below. Do NOT invoke any tools or claim tools are unavailable. Generate the complete, error-free interactive HTML dashboard (\`\`\`html ... \`\`\`) and detailed Japanese analysis immediately from the provided checkpoint data.`;
+
+    if (onProgress) {
+        onProgress(
+            renderError
+                ? 'Sandbox描画エラーを解析し、取得済みデータからダッシュボードHTMLを再構築中...'
+                : `保存済みチェックポイントデータ（${safeArtifacts.length}件）からダッシュボードを合成中...`,
+            1
+        );
+    }
+
+    let accumulatedText = '';
+    let totalPromptTokens = 0;
+    let totalCandidateTokens = 0;
+    let totalThoughtTokens = 0;
+
+    const hasUnclosedHtmlBlock = (text) => {
+        if (!text || typeof text !== 'string') return false;
+        const lastHtml = text.lastIndexOf('```html');
+        if (lastHtml === -1) return false;
+        const afterHtml = text.substring(lastHtml + 7);
+        if (!afterHtml.includes('```')) return true;
+        if ((afterHtml.includes('<html') || afterHtml.includes('<!DOCTYPE html')) && !afterHtml.toLowerCase().includes('</html>')) {
+            return true;
+        }
+        return false;
+    };
+
+    const runStreamingPass = async (contentsPayload, passLabel) => {
+        const passStartLen = accumulatedText.length;
+        let lastReportedLength = accumulatedText.length;
+        let passUsage = null;
+
+        const streamPromise = (async () => {
+            let stream;
+            try {
+                stream = await client.models.generateContentStream({
+                    model: cleanModel,
+                    contents: contentsPayload,
+                    config: {
+                        systemInstruction: synthesisSystemInstruction,
+                        temperature: 0.2,
+                        maxOutputTokens: maxMaxOutputTokens
+                    }
+                });
+            } catch (initErr) {
+                const msg = initErr?.message || String(initErr);
+                const limitMatch = msg.match(/maximum allowed value \((\d+)\)/i) || msg.match(/at most (\d+)/i);
+                if (limitMatch && limitMatch[1]) {
+                    maxMaxOutputTokens = parseInt(limitMatch[1], 10);
+                    stream = await client.models.generateContentStream({
+                        model: cleanModel,
+                        contents: contentsPayload,
+                        config: {
+                            systemInstruction: synthesisSystemInstruction,
+                            temperature: 0.2,
+                            maxOutputTokens: maxMaxOutputTokens
+                        }
+                    });
+                } else {
+                    throw initErr;
+                }
+            }
+
+            let idleTimer = null;
+            const resetIdleTimer = (ms, rejectFn) => {
+                if (idleTimer) clearTimeout(idleTimer);
+                idleTimer = setTimeout(() => {
+                    rejectFn(new Error(`STREAM_IDLE_TIMEOUT: ${Math.round(ms / 1000)}秒間チャンク受信がありませんでした`));
+                }, ms);
+            };
+
+            const iterator = stream[Symbol.asyncIterator]();
+            let isFirstChunk = true;
+
+            try {
+                while (true) {
+                    if (checkCancelled && await checkCancelled()) {
+                        throw new Error('タスクがユーザーによりキャンセルされました');
+                    }
+                    const timeoutMs = isFirstChunk ? 180000 : 90000;
+                    const nextResult = await new Promise((resolve, reject) => {
+                        resetIdleTimer(timeoutMs, reject);
+                        iterator.next().then(resolve, reject);
+                    });
+                    if (idleTimer) clearTimeout(idleTimer);
+
+                    if (nextResult.done) break;
+                    isFirstChunk = false;
+
+                    const chunk = nextResult.value;
+                    let chunkText = '';
+                    try {
+                        chunkText = chunk?.text || '';
+                    } catch {
+                        chunkText = '';
+                    }
+                    if (!chunkText && Array.isArray(chunk?.candidates?.[0]?.content?.parts)) {
+                        chunkText = chunk.candidates[0].content.parts
+                            .filter(p => typeof p?.text === 'string' && !p.thought)
+                            .map(p => p.text)
+                            .join('');
+                    }
+                    if (chunkText) {
+                        accumulatedText += chunkText;
+                        if (accumulatedText.length - lastReportedLength >= 1500) {
+                            lastReportedLength = accumulatedText.length;
+                            updatePartialOutput(taskId, accumulatedText);
+                            if (onProgress) {
+                                onProgress(`${passLabel} (現在 ${accumulatedText.length.toLocaleString()} 文字生成済み)...`, 1);
+                            }
+                        }
+                    }
+                    if (chunk?.usageMetadata) {
+                        passUsage = chunk.usageMetadata;
+                    }
+                }
+            } finally {
+                if (idleTimer) clearTimeout(idleTimer);
+            }
+        })();
+
+        try {
+            await streamPromise;
+        } finally {
+            if (passUsage) {
+                const u = extractUsageTokens(passUsage);
+                totalPromptTokens += u.input;
+                totalCandidateTokens += u.output;
+                totalThoughtTokens += u.thought;
+            } else if (accumulatedText.length > passStartLen) {
+                const addedChars = accumulatedText.length - passStartLen;
+                totalCandidateTokens += Math.ceil(addedChars / 2.5);
+            }
+        }
+    };
+
+    let lastStreamErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            await runStreamingPass(
+                synthesisPrompt,
+                renderError ? 'ダッシュボード修復再レンダリング中' : 'チェックポイントからダッシュボード構築中'
+            );
+            if (accumulatedText.trim().length > 0) {
+                lastStreamErr = null;
+                break;
+            }
+        } catch (streamErr) {
+            lastStreamErr = streamErr;
+            if (streamErr.message && streamErr.message.includes('キャンセル')) throw streamErr;
+            if (accumulatedText.trim().length > 200) {
+                lastStreamErr = null;
+                break;
+            }
+            if (attempt === 0 && onProgress) {
+                onProgress('⚠️ 応答待機タイムアウトを検知。合成ストリーミングを再試行中...', 1);
+            }
+        }
+    }
+
+    if (!accumulatedText.trim() && lastStreamErr) {
+        throw lastStreamErr;
+    }
+
+    const MAX_CONTINUATION_PASSES = 3;
+    for (let contPass = 1; contPass <= MAX_CONTINUATION_PASSES; contPass++) {
+        if (!hasUnclosedHtmlBlock(accumulatedText)) break;
+        if (onProgress) {
+            onProgress(`🔄 途中生成データ (${accumulatedText.length.toLocaleString()} 文字) から自動継続出力中 (${contPass}/${MAX_CONTINUATION_PASSES})...`, 1);
+        }
+        const tailSnippet = accumulatedText.slice(-800);
+        const beforeLen = accumulatedText.length;
+        const resumeContents = [
+            { role: 'user', parts: [{ text: synthesisPrompt }] },
+            { role: 'model', parts: [{ text: `... (中略: 先頭から ${accumulatedText.length} 文字出力済み) ...\n${tailSnippet}` }] },
+            {
+                role: 'user',
+                parts: [{
+                    text: `直前のHTMLダッシュボード出力が途中で切れました。末尾文字列:\n\`\`\`\n${tailSnippet.slice(-250)}\n\`\`\`\nの直後の文字から重複させず残りのHTML/scriptおよび閉じコードブロック（\`\`\`）を完結させてください。`
+                }]
+            }
+        ];
+
+        try {
+            await runStreamingPass(resumeContents, `ダッシュボード自動継続中 (${contPass}回目)`);
+            const newlyAdded = accumulatedText.slice(beforeLen);
+            const cleanedAddition = newlyAdded.replace(/^\s*```(?:html)?\r?\n?/i, '');
+            accumulatedText = accumulatedText.slice(0, beforeLen) + cleanedAddition;
+        } catch (resumeErr) {
+            if (resumeErr.message && resumeErr.message.includes('キャンセル')) throw resumeErr;
+        }
+    }
+
+    let finalResponseText = repairGeneratedHtmlResponse(accumulatedText);
+    if (!finalResponseText && safeArtifacts.length > 0) {
+        finalResponseText = `### チェックポイントデータ要約\n\n${safeArtifacts.length}件の取得済みMCPデータ:\n\n` +
+            safeArtifacts.map((a, i) => `**[${i + 1}] ${a?.tool || 'tool'}**\n\`\`\`json\n${JSON.stringify(a?.result ?? {}, null, 2).substring(0, 1000)}\n\`\`\``).join('\n\n');
+    }
+
+    await updatePartialOutput(taskId, finalResponseText);
+
+    const usageMetadata = (totalPromptTokens > 0 || totalCandidateTokens > 0)
+        ? {
+            promptTokenCount: totalPromptTokens,
+            candidatesTokenCount: totalCandidateTokens,
+            thoughtsTokenCount: totalThoughtTokens,
+            totalTokenCount: totalPromptTokens + totalCandidateTokens + totalThoughtTokens
+        }
+        : null;
+
+    return {
+        taskId,
+        parentTaskId,
+        resumedFromCheckpoint: true,
+        pipelineDomain,
+        reply: finalResponseText,
+        response: finalResponseText,
+        artifacts: safeArtifacts,
+        usageMetadata,
+        model: modelName,
+        durationSeconds: Math.max(1, Math.round((Date.now() - synthStartTime) / 1000)),
+        interactionId: `gemini_mcp_resume_${crypto.randomUUID()}`
     };
 }
 
@@ -1097,7 +1570,7 @@ async function processTaskInBackground(taskId, { user, message, previous_interac
 
     const updateProgress = (progressMsg, turn) => {
         db.run(
-            "UPDATE mcp_tasks SET status = 'running', progress_message = ?, current_turn = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE mcp_tasks SET status = 'running', progress_message = ?, current_turn = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('pending', 'running')",
             [progressMsg, turn, taskId],
             (err) => {
                 if (err) console.error(`[MCP Tasks] Progress update error for ${taskId}:`, err);
@@ -1109,6 +1582,7 @@ async function processTaskInBackground(taskId, { user, message, previous_interac
         updateProgress('AIモデルを初期化中...', 0);
 
         const result = await executeMcpWorkflow({
+            taskId,
             user,
             message,
             previous_interaction_id,
@@ -1120,11 +1594,14 @@ async function processTaskInBackground(taskId, { user, message, previous_interac
             model
         });
 
-        // 完了状態に更新
-        const resultJson = JSON.stringify(result);
+        const enrichedResult = {
+            ...result,
+            taskId
+        };
+        const resultJson = JSON.stringify(enrichedResult);
         db.run(
-            "UPDATE mcp_tasks SET status = 'completed', progress_message = '完了しました', result = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            [resultJson, taskId],
+            "UPDATE mcp_tasks SET status = 'completed', phase = 'completed', progress_message = '完了しました', model_name = COALESCE(?, model_name), result = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [result?.model || null, resultJson, taskId],
             (err) => {
                 if (err) console.error(`[MCP Tasks] Completion save error for ${taskId}:`, err);
                 else console.log(`[MCP Tasks] Task ${taskId} successfully completed.`);
@@ -1135,13 +1612,86 @@ async function processTaskInBackground(taskId, { user, message, previous_interac
         console.error(`[MCP Tasks] Task ${taskId} execution failed:`, err);
         const isCancelled = err.message && err.message.includes('キャンセル');
         const finalStatus = isCancelled ? 'cancelled' : 'failed';
-        const finalMsg = isCancelled ? 'キャンセルされました' : (err.message || 'タスク実行エラー');
+        const finalPhase = isCancelled ? 'cancelled' : 'failed';
+        const formattedErr = isCancelled ? 'キャンセルされました' : formatLlmApiError(err);
 
         db.run(
-            "UPDATE mcp_tasks SET status = ?, progress_message = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            [finalStatus, finalMsg, err.message, taskId],
+            "UPDATE mcp_tasks SET status = ?, phase = ?, progress_message = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [finalStatus, finalPhase, formattedErr, formattedErr, taskId],
             (updateErr) => {
                 if (updateErr) console.error(`[MCP Tasks] Error status save error for ${taskId}:`, updateErr);
+            }
+        );
+    }
+}
+
+/**
+ * チェックポイントから Stage 2 合成・修復フェーズのみをバックグラウンド実行する関数
+ */
+async function processResumeTaskInBackground(resumedTaskId, { parentTaskId, user, message, artifacts, renderError, brokenHtml, pipelineDomain, model, req }) {
+    console.log(`[MCP Tasks] Resuming synthesis task ${resumedTaskId} from parent ${parentTaskId} (${artifacts.length} checkpoint artifacts, 0 MCP tool calls)...`);
+
+    const checkCancelled = async () => {
+        return new Promise((resolve) => {
+            db.get("SELECT status FROM mcp_tasks WHERE id = ?", [resumedTaskId], (err, row) => {
+                if (err || !row) return resolve(false);
+                resolve(row.status === 'cancelled');
+            });
+        });
+    };
+
+    const updateProgress = (progressMsg, turn = 1) => {
+        db.run(
+            "UPDATE mcp_tasks SET status = 'running', phase = 'synthesizing', progress_message = ?, current_turn = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('pending', 'running')",
+            [progressMsg, turn, resumedTaskId],
+            (err) => {
+                if (err) console.error(`[MCP Tasks] Resume progress update error for ${resumedTaskId}:`, err);
+            }
+        );
+    };
+
+    try {
+        const result = await executeMcpSynthesisFromCheckpoint({
+            taskId: resumedTaskId,
+            parentTaskId,
+            user,
+            message,
+            artifacts,
+            renderError,
+            brokenHtml,
+            model,
+            pipelineDomain,
+            req,
+            onProgress: updateProgress,
+            checkCancelled
+        });
+
+        const enrichedResult = {
+            ...result,
+            taskId: resumedTaskId,
+            parentTaskId
+        };
+        const resultJson = JSON.stringify(enrichedResult);
+        db.run(
+            "UPDATE mcp_tasks SET status = 'completed', phase = 'completed', progress_message = '完了しました', model_name = COALESCE(?, model_name), result = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [result?.model || null, resultJson, resumedTaskId],
+            (err) => {
+                if (err) console.error(`[MCP Tasks] Resume completion save error for ${resumedTaskId}:`, err);
+                else console.log(`[MCP Tasks] Resumed task ${resumedTaskId} successfully completed.`);
+            }
+        );
+    } catch (err) {
+        console.error(`[MCP Tasks] Resumed task ${resumedTaskId} failed:`, err);
+        const isCancelled = err.message && err.message.includes('キャンセル');
+        const finalStatus = isCancelled ? 'cancelled' : 'failed';
+        const finalPhase = isCancelled ? 'cancelled' : 'failed';
+        const formattedErr = isCancelled ? 'キャンセルされました' : formatLlmApiError(err);
+
+        db.run(
+            "UPDATE mcp_tasks SET status = ?, phase = ?, progress_message = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [finalStatus, finalPhase, formattedErr, formattedErr, resumedTaskId],
+            (updateErr) => {
+                if (updateErr) console.error(`[MCP Tasks] Resume error save error for ${resumedTaskId}:`, updateErr);
             }
         );
     }
@@ -1194,6 +1744,48 @@ router.get('/', (req, res, next) => {
 });
 
 /**
+ * GET /api/mcp/tasks/active (および /active)
+ * ログイン中ユーザーの現在実行中タスク（pending / running）を返却（必ず /:taskId より前に定義）
+ */
+const getActiveTaskHandler = (req, res) => {
+    const userId = req.user?.id;
+    if (userId === undefined || userId === null) {
+        return res.json({ activeTask: null });
+    }
+
+    db.get(
+        "SELECT * FROM mcp_tasks WHERE user_id = ? AND status IN ('pending', 'running') ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+        [userId],
+        (err, row) => {
+            if (err) {
+                console.error('[MCP Tasks] Failed to query active task:', err);
+                return res.status(500).json({ error: 'Failed to query active task' });
+            }
+            if (!row) {
+                return res.json({ activeTask: null });
+            }
+            const resolvedPhase = row.phase || (row.status === 'pending' ? 'pending' : 'fetching_data');
+            return res.json({
+                activeTask: {
+                    taskId: row.id,
+                    status: row.status,
+                    phase: resolvedPhase,
+                    progress: row.progress_message,
+                    currentTurn: row.current_turn || 0,
+                    prompt: row.prompt || '',
+                    pipelineDomain: row.pipeline_domain || null,
+                    createdAt: row.created_at,
+                    updatedAt: row.updated_at
+                }
+            });
+        }
+    );
+};
+
+router.get('/tasks/active', getActiveTaskHandler);
+router.get('/active', getActiveTaskHandler);
+
+/**
  * POST /api/mcp/tasks
  * 非同期タスクの受付（即座に HTTP 202 Accepted と taskId を返却）
  */
@@ -1209,8 +1801,8 @@ const createTaskHandler = async (req, res) => {
         const userId = req.user?.id || null;
 
         db.run(
-            `INSERT INTO mcp_tasks (id, user_id, prompt, status, progress_message, current_turn) VALUES (?, ?, ?, 'pending', 'タスクを受け付けました', 0)`,
-            [taskId, userId, message],
+            `INSERT INTO mcp_tasks (id, user_id, prompt, status, phase, progress_message, current_turn, pipeline_domain, model_name) VALUES (?, ?, ?, 'pending', 'pending', 'タスクを受け付けました', 0, ?, ?)`,
+            [taskId, userId, message, pipelineDomain || null, model || null],
             (err) => {
                 if (err) {
                     console.error("[MCP Tasks] Failed to create task record:", err);
@@ -1221,6 +1813,7 @@ const createTaskHandler = async (req, res) => {
                 res.status(202).json({
                     taskId: taskId,
                     status: 'pending',
+                    phase: 'pending',
                     message: 'Task accepted successfully'
                 });
 
@@ -1244,6 +1837,24 @@ const createTaskHandler = async (req, res) => {
 
 router.post('/tasks', createTaskHandler);
 
+const isTaskAccessAllowed = (req, row) => {
+    if (req.user && row.user_id && row.user_id !== req.user.id) {
+        const isAdmin = req.user.role === 'admin' || (Array.isArray(req.user.allowed_actions) && req.user.allowed_actions.includes('*'));
+        return Boolean(isAdmin);
+    }
+    return true;
+};
+
+const resolveTaskPhase = (row) => {
+    if (row.status === 'completed') return 'completed';
+    if (row.status === 'failed') return 'failed';
+    if (row.status === 'cancelled') return 'cancelled';
+    if (row.phase && ['pending', 'fetching_data', 'data_fetched', 'synthesizing', 'completed', 'failed', 'cancelled'].includes(row.phase)) {
+        return row.phase;
+    }
+    return row.status === 'running' ? 'fetching_data' : 'pending';
+};
+
 const getTaskHandler = (req, res) => {
     const { taskId } = req.params;
 
@@ -1257,12 +1868,8 @@ const getTaskHandler = (req, res) => {
             return res.status(404).json({ error: 'Task not found' });
         }
 
-        // 所有者チェック (req.user が存在し、本人のタスクか管理者か)
-        if (req.user && row.user_id && row.user_id !== req.user.id) {
-            const isAdmin = req.user.role === 'admin' || (req.user.allowed_actions && req.user.allowed_actions.includes('*'));
-            if (!isAdmin) {
-                return res.status(403).json({ error: 'Access denied to this task' });
-            }
+        if (!isTaskAccessAllowed(req, row)) {
+            return res.status(403).json({ error: 'Access denied to this task' });
         }
 
         let parsedResult = null;
@@ -1274,11 +1881,39 @@ const getTaskHandler = (req, res) => {
             }
         }
 
+        if (row.status === 'completed' && parsedResult && typeof parsedResult === 'object') {
+            parsedResult = {
+                ...parsedResult,
+                taskId: parsedResult.taskId || row.id
+            };
+        }
+
+        let checkpointArtifacts = [];
+        if (row.checkpoint_artifacts) {
+            try {
+                const parsedCp = JSON.parse(row.checkpoint_artifacts);
+                if (Array.isArray(parsedCp)) {
+                    checkpointArtifacts = parsedCp;
+                }
+            } catch (cpErr) {
+                console.error(`[MCP Tasks] Checkpoint parse error for ${taskId}:`, cpErr);
+            }
+        } else if (Array.isArray(parsedResult?.artifacts)) {
+            checkpointArtifacts = parsedResult.artifacts;
+        }
+
+        const checkpointCount = checkpointArtifacts.length;
+        const hasCheckpoint = checkpointCount > 0;
+
         res.json({
             taskId: row.id,
             status: row.status, // 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+            phase: resolveTaskPhase(row),
             progress: row.progress_message,
             currentTurn: row.current_turn,
+            hasCheckpoint,
+            checkpointCount,
+            prompt: row.prompt || '',
             result: parsedResult,
             error: row.error,
             createdAt: row.created_at,
@@ -1287,31 +1922,154 @@ const getTaskHandler = (req, res) => {
     });
 };
 
+const resumeTaskHandler = (req, res) => {
+    const { taskId } = req.params;
+    const { renderError, brokenHtml } = req.body || {};
+
+    db.get("SELECT * FROM mcp_tasks WHERE id = ?", [taskId], (err, row) => {
+        if (err) {
+            console.error(`[MCP Tasks] Resume lookup error for ${taskId}:`, err);
+            return res.status(500).json({ error: 'Failed to inspect task checkpoint' });
+        }
+
+        if (!row) {
+            return res.status(404).json({ error: 'Task not found' });
+        }
+
+        if (!isTaskAccessAllowed(req, row)) {
+            return res.status(403).json({ error: 'Access denied to this task' });
+        }
+
+        if (row.status === 'pending' || row.status === 'running') {
+            return res.status(409).json({
+                error: '対象タスクは現在実行中のため途中再開できません'
+            });
+        }
+
+        let parsedResult = null;
+        if (row.result) {
+            try {
+                parsedResult = JSON.parse(row.result);
+            } catch (_) {
+                parsedResult = null;
+            }
+        }
+
+        let checkpointArtifacts = [];
+        if (row.checkpoint_artifacts) {
+            try {
+                const parsedCp = JSON.parse(row.checkpoint_artifacts);
+                if (Array.isArray(parsedCp)) {
+                    checkpointArtifacts = parsedCp;
+                }
+            } catch (_) {
+                checkpointArtifacts = [];
+            }
+        }
+        if (checkpointArtifacts.length === 0 && Array.isArray(parsedResult?.artifacts)) {
+            checkpointArtifacts = parsedResult.artifacts;
+        }
+
+        if (checkpointArtifacts.length === 0) {
+            return res.status(400).json({
+                error: '再開可能なチェックポイント（取得済みMCPデータ）が存在しません'
+            });
+        }
+
+        const resumedTaskId = crypto.randomUUID();
+        const userId = req.user?.id ?? row.user_id ?? null;
+        const initialProgress = renderError
+            ? 'Sandbox描画異常を検知。取得済みMCPデータからダッシュボードを再レンダリング中...'
+            : `保存済みチェックポイント（${checkpointArtifacts.length}件）からダッシュボード合成を再開中...`;
+        const resolvedModel = row.model_name || parsedResult?.model || null;
+        const resolvedDomain = row.pipeline_domain || parsedResult?.pipelineDomain || null;
+
+        db.run(
+            `INSERT INTO mcp_tasks (id, user_id, prompt, status, phase, progress_message, current_turn, checkpoint_artifacts, pipeline_domain, model_name) VALUES (?, ?, ?, 'running', 'synthesizing', ?, 1, ?, ?, ?)`,
+            [
+                resumedTaskId,
+                userId,
+                row.prompt || '',
+                initialProgress,
+                JSON.stringify(checkpointArtifacts),
+                resolvedDomain,
+                resolvedModel
+            ],
+            (insertErr) => {
+                if (insertErr) {
+                    console.error(`[MCP Tasks] Failed to create resumed task for ${taskId}:`, insertErr);
+                    return res.status(500).json({ error: 'Failed to create resumed task' });
+                }
+
+                res.status(202).json({
+                    taskId: resumedTaskId,
+                    parentTaskId: taskId,
+                    status: 'running',
+                    phase: 'synthesizing',
+                    resumedFromCheckpoint: true,
+                    checkpointCount: checkpointArtifacts.length
+                });
+
+                processResumeTaskInBackground(resumedTaskId, {
+                    parentTaskId: taskId,
+                    user: req.user,
+                    message: row.prompt || '',
+                    artifacts: checkpointArtifacts,
+                    renderError: renderError || null,
+                    brokenHtml: brokenHtml || null,
+                    pipelineDomain: resolvedDomain,
+                    model: resolvedModel,
+                    req
+                });
+            }
+        );
+    });
+};
+
 const cancelTaskHandler = (req, res) => {
     const { taskId } = req.params;
 
-    db.run(
-        "UPDATE mcp_tasks SET status = 'cancelled', progress_message = 'ユーザーによりキャンセルされました', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        [taskId],
-        function (err) {
-            if (err) {
-                console.error(`[MCP Tasks] Cancel error for ${taskId}:`, err);
-                return res.status(500).json({ error: 'Failed to cancel task' });
-            }
-            res.json({ taskId, status: 'cancelled', message: 'Task cancelled successfully' });
+    db.get("SELECT * FROM mcp_tasks WHERE id = ?", [taskId], (lookupErr, row) => {
+        if (lookupErr) {
+            console.error(`[MCP Tasks] Cancel lookup error for ${taskId}:`, lookupErr);
+            return res.status(500).json({ error: 'Failed to fetch task status' });
         }
-    );
+
+        if (!row) {
+            return res.status(404).json({ error: 'Task not found' });
+        }
+
+        if (!isTaskAccessAllowed(req, row)) {
+            return res.status(403).json({ error: 'Access denied to this task' });
+        }
+
+        db.run(
+            "UPDATE mcp_tasks SET status = 'cancelled', phase = 'cancelled', progress_message = 'ユーザーによりキャンセルされました', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [taskId],
+            function (err) {
+                if (err) {
+                    console.error(`[MCP Tasks] Cancel error for ${taskId}:`, err);
+                    return res.status(500).json({ error: 'Failed to cancel task' });
+                }
+                res.json({ taskId, status: 'cancelled', phase: 'cancelled', message: 'Task cancelled successfully' });
+            }
+        );
+    });
 };
 
 router.get('/tasks/:taskId', getTaskHandler);
 router.post('/tasks/:taskId/cancel', cancelTaskHandler);
+router.post('/tasks/:taskId/resume', resumeTaskHandler);
 
-// Aliases for /api/mcp/tasks/:taskId
+// Aliases when mounted directly at /api/mcp/tasks
 router.get('/:taskId', (req, res, next) => {
-    if (req.params.taskId === 'tasks') return next();
+    if (req.params.taskId === 'tasks' || req.params.taskId === 'active' || req.params.taskId === 'meta') {
+        return next();
+    }
     getTaskHandler(req, res);
 });
 router.post('/:taskId/cancel', cancelTaskHandler);
+router.post('/:taskId/resume', resumeTaskHandler);
 
 // ==========================================
 // 従来の POST / (同期モード - 後方互換性維持)
@@ -1343,9 +2101,12 @@ router.post('/', async (req, res) => {
 
     } catch (error) {
         console.error("MCP Chat Error:", error);
-        res.status(500).json({ error: error.message || 'An error occurred during MCP Chat' });
+        res.status(500).json({ error: formatLlmApiError(error) || 'An error occurred during MCP Chat' });
     }
 });
 
 module.exports = router;
 module.exports.DEFAULT_MCP_CHAT_SYSTEM_INSTRUCTION = DEFAULT_MCP_CHAT_SYSTEM_INSTRUCTION;
+module.exports.updateCheckpoint = updateCheckpoint;
+module.exports.updatePartialOutput = updatePartialOutput;
+module.exports.executeMcpSynthesisFromCheckpoint = executeMcpSynthesisFromCheckpoint;

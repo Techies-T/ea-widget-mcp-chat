@@ -1,10 +1,35 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useId, useMemo } from 'react';
 
-// Generative UI: HTML Live Preview Component
-const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
+// Generative UI: HTML Live Preview Component with Sandbox Error Detection & Checkpoint Repair Bridge
+const HtmlPreviewCodeBlock = ({
+    code,
+    capabilities = [],
+    taskId = null,
+    isRepairing = false,
+    onSaveToKnowledge,
+    onOpen,
+    onRequestRepair
+}) => {
     const [viewMode, setViewMode] = useState('preview'); // 'preview' or 'code'
     const [isExpanded, setIsExpanded] = useState(false);
+    const [errorState, setErrorState] = useState({ codeKey: null, message: null });
     const iframeRef = useRef(null);
+
+    const rawId = useId();
+    const previewId = useMemo(
+        () => `genui_${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+        [rawId]
+    );
+
+    const sandboxError = errorState.codeKey === code ? errorState.message : null;
+
+    const canOpenLiveConcierge = Array.isArray(capabilities) &&
+        capabilities.includes('capability:live-concierge') &&
+        Boolean(onOpen);
+
+    const canOpenDesktopBrowser = Array.isArray(capabilities) &&
+        capabilities.includes('capability:desktop-browser') &&
+        Boolean(onOpen);
 
     const updateHeight = () => {
         try {
@@ -15,7 +40,9 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
                     iframeRef.current.style.height = `${Math.min(scrollH + 30, 1200)}px`;
                 }
             }
-        } catch (_) {}
+        } catch {
+            // Ignore cross-origin / transient layout read errors
+        }
     };
 
     useEffect(() => {
@@ -25,6 +52,28 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
         }
     }, [viewMode, code, isExpanded]);
 
+    useEffect(() => {
+        const handleSandboxMessage = (event) => {
+            if (
+                event.source === iframeRef.current?.contentWindow &&
+                event.data?.type === 'EA_GENUI_SANDBOX_ERROR' &&
+                event.data?.previewId === previewId
+            ) {
+                const baseMsg = String(event.data.message || 'スクリプトまたは描画エラーが発生しました');
+                const loc = typeof event.data.line === 'number' && event.data.line > 0
+                    ? ` (L${event.data.line}${typeof event.data.col === 'number' && event.data.col > 0 ? `:${event.data.col}` : ''})`
+                    : '';
+                setErrorState({
+                    codeKey: code,
+                    message: `${baseMsg}${loc}`
+                });
+            }
+        };
+
+        window.addEventListener('message', handleSandboxMessage);
+        return () => window.removeEventListener('message', handleSandboxMessage);
+    }, [previewId, code]);
+
     const openInNewTab = () => {
         const blob = new Blob([preparedCode || code], { type: 'text/html;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -32,7 +81,7 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
     };
 
     const openInBrowserWindow = () => {
-        if (onOpen) {
+        if (canOpenDesktopBrowser && onOpen) {
             const windowId = `analytics-dashboard-${Date.now()}`;
             let title = 'AI Analytics ダッシュボード';
             const titleMatch = code.match(/<title>([^<]+)<\/title>/i) || code.match(/<h[12][^>]*>([^<]+)<\/h[12]>/i);
@@ -45,8 +94,18 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
         }
     };
 
-    // srcDoc 用に未完結スクリプトの自動補完および DOMContentLoaded / 耐障害フォールバックを注入
-    const preparedCode = React.useMemo(() => {
+    const handleTriggerRepair = (customReason) => {
+        if (!onRequestRepair || isRepairing) return;
+        const errorMessage = customReason || sandboxError || 'ダッシュボードの再構築・描画修復リクエスト';
+        onRequestRepair({
+            taskId,
+            error: errorMessage,
+            brokenHtml: code
+        });
+    };
+
+    // srcDoc 用に未完結スクリプトの自動補完および Sandbox 異常検知・耐障害ブリッジを注入
+    const preparedCode = useMemo(() => {
         if (!code) return '';
         let sanitized = code;
         const scriptOpenCount = (sanitized.match(/<script\b[^>]*>/gi) || []).length;
@@ -55,39 +114,132 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
             sanitized += '\n;/* unclosed block auto-recovery */\n</script></body></html>';
         }
 
+        const serializedPreviewId = JSON.stringify(previewId);
         const headSafetyScript = `
 <script>
-window.onerror = function(msg, url, line, col, error) {
-    console.warn("GenUI Widget script error intercepted:", msg);
-    // スクリプトエラーでタブ切り替え等が停止した場合に備え、デフォルトで最初のタブコンテンツを表示
-    setTimeout(function() {
-        var panels = document.querySelectorAll('[id^="content-"], [id^="tab-content-"]');
-        if (panels.length > 0) {
-            var anyVisible = false;
-            panels.forEach(function(p) {
-                if (!p.classList.contains('hidden') && p.style.display !== 'none') anyVisible = true;
-            });
-            if (!anyVisible && panels[0]) {
-                panels[0].classList.remove('hidden');
-                panels[0].style.display = 'block';
-            }
-        }
-    }, 150);
-    return false;
-};
 (function() {
+    var PREVIEW_ID = ${serializedPreviewId};
+    var __eaSandboxErrorSent = false;
+    var __eaCapturedConsoleErrors = [];
+
+    var origConsoleError = console.error;
+    console.error = function() {
+        try {
+            var joined = Array.prototype.slice.call(arguments).map(function(a) {
+                if (a && a.message) return a.message;
+                return typeof a === 'string' ? a : JSON.stringify(a);
+            }).join(' ');
+            if (joined) __eaCapturedConsoleErrors.push(joined);
+        } catch (_) {}
+        if (origConsoleError) return origConsoleError.apply(console, arguments);
+    };
+
+    function notifyParentError(message, line, col) {
+        if (__eaSandboxErrorSent) return;
+        var cleanMsg = String(message || 'Unknown sandbox error');
+        if (cleanMsg.indexOf('ResizeObserver loop') !== -1) return;
+        __eaSandboxErrorSent = true;
+        try {
+            if (window.parent && window.parent !== window) {
+                window.parent.postMessage({
+                    type: 'EA_GENUI_SANDBOX_ERROR',
+                    previewId: PREVIEW_ID,
+                    message: cleanMsg,
+                    line: typeof line === 'number' ? line : null,
+                    col: typeof col === 'number' ? col : null
+                }, '*');
+            }
+        } catch (_) {}
+    }
+
+    window.onerror = function(msg, url, line, col, error) {
+        console.warn("GenUI Widget script error intercepted:", msg);
+        var detail = (error && error.message) ? error.message : String(msg || 'Script execution error');
+        notifyParentError(detail, line, col);
+        // スクリプトエラーでタブ切り替え等が停止した場合に備え、デフォルトで最初のタブコンテンツを表示
+        setTimeout(function() {
+            var panels = document.querySelectorAll('[id^="content-"], [id^="tab-content-"]');
+            if (panels.length > 0) {
+                var anyVisible = false;
+                panels.forEach(function(p) {
+                    if (!p.classList.contains('hidden') && p.style.display !== 'none') anyVisible = true;
+                });
+                if (!anyVisible && panels[0]) {
+                    panels[0].classList.remove('hidden');
+                    panels[0].style.display = 'block';
+                }
+            }
+        }, 150);
+        return false;
+    };
+
+    window.addEventListener('unhandledrejection', function(event) {
+        var reason = event && event.reason;
+        var detail = (reason && reason.message) ? reason.message : String(reason || 'Unhandled Promise Rejection');
+        notifyParentError('Unhandled Promise Rejection: ' + detail, null, null);
+    });
+
+    var __eaHealthChecked = false;
+    function checkSandboxRenderHealth() {
+        if (__eaHealthChecked || __eaSandboxErrorSent) return;
+        __eaHealthChecked = true;
+        try {
+            var body = document.body;
+            if (!body) {
+                notifyParentError('HTML body 要素が存在せず、ダッシュボードが描画されていません。', null, null);
+                return;
+            }
+            var visibleText = (body.innerText || '').replace(/\\s+/g, '');
+            var visualNodes = body.querySelectorAll('canvas, svg, table, img, iframe');
+            if (visibleText.length === 0 && visualNodes.length === 0) {
+                notifyParentError('ダッシュボードの描画結果が空（空白画面）です。スクリプト初期化が中断された可能性があります。', null, null);
+                return;
+            }
+
+            var canvases = Array.prototype.slice.call(body.querySelectorAll('canvas'));
+            if (canvases.length > 0) {
+                var scriptsText = Array.prototype.slice.call(document.querySelectorAll('script'))
+                    .map(function(s) { return (s.src || '') + ' ' + (s.textContent || ''); })
+                    .join(' ');
+                var usesChartJs = /chart(\\.umd|\\.min)?\\.js|new\\s+Chart\\s*\\(/i.test(scriptsText);
+                if (usesChartJs && typeof window.Chart === 'undefined') {
+                    notifyParentError('Chart.js ライブラリが読み込まれていないためグラフを描画できません。', null, null);
+                    return;
+                }
+                if (typeof window.Chart !== 'undefined' && typeof window.Chart.getChart === 'function') {
+                    var anyChartMounted = canvases.some(function(c) {
+                        return Boolean(window.Chart.getChart(c) || c.__chartjs);
+                    });
+                    if (!anyChartMounted) {
+                        var errHint = __eaCapturedConsoleErrors.length > 0
+                            ? ' (' + __eaCapturedConsoleErrors[0].slice(0, 140) + ')'
+                            : '';
+                        notifyParentError('Chart.js グラフが1件も初期化・描画されていません' + errHint, null, null);
+                        return;
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+
     function fireReady() {
         try {
             window.dispatchEvent(new Event('DOMContentLoaded'));
             window.dispatchEvent(new Event('load'));
         } catch (_) {}
     }
+
+    window.addEventListener('load', function() {
+        setTimeout(checkSandboxRenderHealth, 600);
+    });
+
     if (document.readyState === 'complete' || document.readyState === 'interactive') {
         setTimeout(fireReady, 50);
         setTimeout(fireReady, 300);
+        setTimeout(checkSandboxRenderHealth, 650);
     } else {
-        document.addEventListener('DOMContentLoaded', () => setTimeout(fireReady, 50));
-        window.addEventListener('load', () => setTimeout(fireReady, 50));
+        document.addEventListener('DOMContentLoaded', function() { setTimeout(fireReady, 50); });
+        window.addEventListener('load', function() { setTimeout(fireReady, 50); });
     }
 })();
 </script>
@@ -95,21 +247,42 @@ window.onerror = function(msg, url, line, col, error) {
         if (sanitized.includes('<head>')) {
             return sanitized.replace('<head>', `<head>${headSafetyScript}`);
         }
-        if (sanitized.includes('</body>')) {
-            return sanitized.replace('</body>', `${headSafetyScript}</body>`);
+        if (sanitized.includes('<html')) {
+            return sanitized.replace(/<html[^>]*>/i, (m) => `${m}<head>${headSafetyScript}</head>`);
         }
         return headSafetyScript + sanitized;
-    }, [code]);
+    }, [code, previewId]);
 
     return (
         <div className={`my-4 border border-gray-200 dark:border-gray-800 rounded-xl overflow-hidden shadow-sm bg-white dark:bg-[#1a1a1a] not-prose transition-all ${isExpanded ? 'ring-2 ring-indigo-400' : ''}`}>
-            <div className="bg-gray-100/90 dark:bg-[#252526] backdrop-blur px-3 py-2 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between text-xs">
+            <div className="bg-gray-100/90 dark:bg-[#252526] backdrop-blur px-3 py-2 border-b border-gray-200 dark:border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2">
-                    <span className="text-base">⚡</span>
+                    <span className="text-base" aria-hidden="true">⚡</span>
                     <span className="font-semibold text-gray-700 dark:text-gray-200">Generative UI Widget</span>
                     <span className="text-[10px] bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 px-2 py-0.5 rounded border border-indigo-100 dark:border-indigo-800/40 font-medium">Interactive Preview</span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    {taskId && onRequestRepair && (
+                        <button
+                            type="button"
+                            disabled={isRepairing}
+                            onClick={() => handleTriggerRepair()}
+                            className="px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 disabled:opacity-60 disabled:cursor-not-allowed dark:bg-amber-950/40 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-300 text-xs font-semibold transition-colors border border-amber-200 dark:border-amber-800/50 flex items-center gap-1.5 shadow-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+                            title="MCPツールの再クエリを行わず、取得済みチェックポイントデータからダッシュボードHTMLを再構築します"
+                        >
+                            {isRepairing ? (
+                                <>
+                                    <span className="inline-block w-3 h-3 border-2 border-amber-600 border-t-transparent rounded-full animate-spin" aria-hidden="true"></span>
+                                    <span>再構築中...</span>
+                                </>
+                            ) : (
+                                <>
+                                    <span aria-hidden="true">🔄</span>
+                                    <span>再構築</span>
+                                </>
+                            )}
+                        </button>
+                    )}
                     {onSaveToKnowledge && (
                         <button
                             type="button"
@@ -117,7 +290,7 @@ window.onerror = function(msg, url, line, col, error) {
                             className="px-2.5 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-900/40 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold transition-colors border border-indigo-200 dark:border-indigo-700/50 flex items-center gap-1.5 shadow-xs"
                             title="このダッシュボードをナレッジベースに保存してチームで共有"
                         >
-                            <span>📚</span>
+                            <span aria-hidden="true">📚</span>
                             <span>ナレッジに保存</span>
                         </button>
                     )}
@@ -129,7 +302,7 @@ window.onerror = function(msg, url, line, col, error) {
                     >
                         {isExpanded ? "縮小" : "拡大"}
                     </button>
-                    {onOpen && (
+                    {canOpenLiveConcierge && (
                         <button
                             type="button"
                             onClick={() => {
@@ -144,18 +317,18 @@ window.onerror = function(msg, url, line, col, error) {
                             className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-xs"
                             title="Live Concierge を起動し、この HTML/SVG ダッシュボードを画面表示しながら音声解説を聞く"
                         >
-                            <span>🎙️</span>
+                            <span aria-hidden="true">🎙️</span>
                             <span>Live解説</span>
                         </button>
                     )}
-                    {onOpen && (
+                    {canOpenDesktopBrowser && (
                         <button
                             type="button"
                             onClick={openInBrowserWindow}
                             className="px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-xs font-semibold transition-colors border border-emerald-200 dark:border-emerald-800/50 flex items-center gap-1.5 shadow-xs"
                             title="Employee Agent デスクトップ内のBrowserウィンドウとして開く（リサイズ・スクロール対応）"
                         >
-                            <span>🖥️</span>
+                            <span aria-hidden="true">🖥️</span>
                             <span>デスクトップで開く</span>
                         </button>
                     )}
@@ -185,8 +358,56 @@ window.onerror = function(msg, url, line, col, error) {
                     </div>
                 </div>
             </div>
+
+            {sandboxError && (
+                <div
+                    role="alert"
+                    className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+                >
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <span className="text-sm flex-shrink-0 mt-0.5" aria-hidden="true">⚠️</span>
+                        <div className="min-w-0">
+                            <p className="font-semibold text-amber-900 dark:text-amber-100">
+                                ダッシュボードの描画異常・スクリプトエラーを検知しました
+                            </p>
+                            <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 font-mono truncate" title={sandboxError}>
+                                {sandboxError}
+                            </p>
+                        </div>
+                    </div>
+                    {onRequestRepair && (
+                        <button
+                            type="button"
+                            disabled={isRepairing}
+                            onClick={() => handleTriggerRepair(sandboxError)}
+                            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-xs flex-shrink-0 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        >
+                            {isRepairing ? (
+                                <>
+                                    <span className="inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" aria-hidden="true"></span>
+                                    <span>取得済みデータから再レンダリング中...</span>
+                                </>
+                            ) : (
+                                <>
+                                    <span aria-hidden="true">🛠️</span>
+                                    <span>取得済みデータから再レンダリング（データ再取得不要）</span>
+                                </>
+                            )}
+                        </button>
+                    )}
+                </div>
+            )}
+
             {viewMode === 'preview' ? (
-                <div className="w-full bg-slate-900/5 p-2 overflow-auto">
+                <div className="relative w-full bg-slate-900/5 p-2 overflow-auto">
+                    {isRepairing && (
+                        <div className="absolute inset-2 z-10 rounded-lg bg-white/75 dark:bg-gray-900/75 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-indigo-900 dark:text-indigo-200">
+                            <div className="w-7 h-7 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" aria-hidden="true"></div>
+                            <span className="text-xs font-semibold">
+                                取得済みMCPデータからダッシュボードを再レンダリングしています...
+                            </span>
+                        </div>
+                    )}
                     <iframe
                         ref={iframeRef}
                         onLoad={updateHeight}

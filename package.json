@@ -1,7 +1,7 @@
 {
   "name": "@techies/ea-widget-mcp-chat",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Independent ZTA MCP Chat Client Widget Plugin for EmployeeAgent-Core (EA-Widget Protocol v1 + PQC Hybrid Signed)",
   "type": "module",
   "scripts": {
@@ -11,7 +11,8 @@
     "start": "node server/index.cjs",
     "build": "vite build",
     "sign": "node \"../EmployeeAgent-Core/scripts/sign-widget-plugin.cjs\" --dir .",
-    "build:signed": "npm run build && npm run sign"
+    "build:signed": "npm run build && npm run sign",
+    "verify:formal": "node scripts/formal-verify.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.8.0",

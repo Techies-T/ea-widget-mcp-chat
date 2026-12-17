@@ -75,6 +75,7 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
                 extractedTitle = defaultTitle;
             }
             setTitle(extractedTitle || 'AI Analytics レポート');
+            setSelectedPodId(context?.defaultPodId || '');
             setError('');
             setSuccessMessage('');
 
@@ -82,17 +83,9 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
             fetch('/api/pods')
                 .then(res => res.json())
                 .then(data => {
-                    const availablePods = data.pods || [];
+                    const availablePods = Array.isArray(data) ? data : (Array.isArray(data?.pods) ? data.pods : []);
                     setPods(availablePods);
-                    // If there is a digital agency or analytics pod, default to it
-                    const defaultPod = availablePods.find(p => p.name.includes('デジ庁') || p.name.includes('分析') || p.id.includes('digital-agency'));
-                    if (defaultPod) {
-                        setSelectedPodId(defaultPod.id);
-                    } else if (availablePods.length > 0) {
-                        setSelectedPodId(availablePods[0].id);
-                    } else {
-                        setSelectedPodId('');
-                    }
+                    setSelectedPodId(context?.defaultPodId || '');
                 })
                 .catch(err => console.error('Failed to fetch pods:', err));
         }
@@ -197,6 +190,7 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
                 content: finalContent,
                 tags: tags.split(',').map(t => t.trim()).filter(Boolean),
                 pod_id: selectedPodId || null,
+                model_name: modelName,
                 input_tokens: inputTokens,
                 output_tokens: outputTokens + thoughtTokens
             };
@@ -227,23 +221,29 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
     };
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+        <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="save-knowledge-modal-title"
+        >
             <div className="bg-[#1e1e1e] border border-[#333] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden text-white font-sans flex flex-col">
                 {/* Header */}
                 <div className="px-6 py-4 bg-[#252526] border-b border-[#333] flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
-                        <span className="text-xl">📚</span>
+                        <span className="text-xl" aria-hidden="true">📚</span>
                         <div>
-                            <h3 className="font-semibold text-base">ナレッジベースに保存</h3>
-                            <p className="text-xs text-gray-400">AI Analytics ダッシュボードをチームのナレッジとして共有</p>
+                            <h3 id="save-knowledge-modal-title" className="font-semibold text-base">ナレッジベースに保存</h3>
+                            <p className="text-xs text-gray-400">分析結果やインタラクティブレポートをチームのナレッジとして共有</p>
                         </div>
                     </div>
                     <button
                         type="button"
                         onClick={onClose}
-                        className="text-gray-400 hover:text-white p-1 rounded-lg hover:bg-white/10 transition-colors"
+                        aria-label="モーダルを閉じる"
+                        className="text-gray-400 hover:text-white p-1 rounded-lg hover:bg-white/10 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500"
                     >
-                        <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                         </svg>
                     </button>
@@ -252,12 +252,12 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
                 {/* Form Body */}
                 <form onSubmit={handleSave} className="p-6 space-y-4">
                     {error && (
-                        <div className="p-3 bg-red-900/30 border border-red-700/50 rounded-lg text-xs text-red-300">
+                        <div className="p-3 bg-red-900/30 border border-red-700/50 rounded-lg text-xs text-red-300" role="alert">
                             {error}
                         </div>
                     )}
                     {successMessage && (
-                        <div className="p-3 bg-emerald-900/30 border border-emerald-700/50 rounded-lg text-xs text-emerald-300 flex items-center gap-2">
+                        <div className="p-3 bg-emerald-900/30 border border-emerald-700/50 rounded-lg text-xs text-emerald-300 flex items-center gap-2" role="status">
                             <span>✓</span>
                             <span>{successMessage}</span>
                         </div>
@@ -265,14 +265,15 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
 
                     {/* Title */}
                     <div>
-                        <label className="block text-xs font-semibold text-gray-300 mb-1.5">
+                        <label htmlFor="knowledge-article-title" className="block text-xs font-semibold text-gray-300 mb-1.5">
                             記事タイトル <span className="text-red-400">*</span>
                         </label>
                         <input
+                            id="knowledge-article-title"
                             type="text"
                             value={title}
                             onChange={(e) => setTitle(e.target.value)}
-                            placeholder="例: 行政手続 ライフイベント別デジタル化＆行政改革ダッシュボード"
+                            placeholder="例: AIデータ分析・可視化レポート"
                             className="w-full bg-[#2a2d2e] border border-[#3c3c3c] rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all"
                             required
                         />
@@ -280,10 +281,11 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
 
                     {/* Pod Selection */}
                     <div>
-                        <label className="block text-xs font-semibold text-gray-300 mb-1.5">
+                        <label htmlFor="knowledge-article-pod" className="block text-xs font-semibold text-gray-300 mb-1.5">
                             保存先 Pod（共有グループ）
                         </label>
                         <select
+                            id="knowledge-article-pod"
                             value={selectedPodId}
                             onChange={(e) => setSelectedPodId(e.target.value)}
                             className="w-full bg-[#2a2d2e] border border-[#3c3c3c] rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all"
@@ -302,14 +304,15 @@ const SaveToKnowledgeModal = ({ isOpen, onClose, code, defaultTitle = '', contex
 
                     {/* Tags */}
                     <div>
-                        <label className="block text-xs font-semibold text-gray-300 mb-1.5">
+                        <label htmlFor="knowledge-article-tags" className="block text-xs font-semibold text-gray-300 mb-1.5">
                             タグ（カンマ区切り）
                         </label>
                         <input
+                            id="knowledge-article-tags"
                             type="text"
                             value={tags}
                             onChange={(e) => setTags(e.target.value)}
-                            placeholder="AI Analytics, GenUI, デジタル庁"
+                            placeholder="AI Analytics, GenUI, 分析レポート"
                             className="w-full bg-[#2a2d2e] border border-[#3c3c3c] rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all"
                         />
                     </div>

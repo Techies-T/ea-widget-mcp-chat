@@ -6,24 +6,92 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import SaveToKnowledgeModal from '../components/SaveToKnowledgeModal';
 import HtmlPreviewCodeBlock from '../components/HtmlPreviewCodeBlock';
+import {
+    buildMergedQuickPrompts,
+    filterPromptsForDomain,
+    inferPromptDomain,
+    normalizePromptDomain
+} from '../utils/promptClassifier';
 
-const AURORA_RDS_QUICK_PROMPTS = [
-    {
-        label: '🛡️ Aurora/RDS テーブル＆スキーマ確認',
-        prompt: '接続中の Aurora/RDS のテーブル一覧とスキーマを確認して、各テーブルの役割と主要カラム構成を整理してください。',
-        category: 'aurora-rds'
-    },
-    {
-        label: '📊 Aurora/RDS サマリーダッシュボード',
-        prompt: '接続中の Aurora/RDS の主要テーブルのレコード件数とサマリーを集計し、インタラクティブなHTMLダッシュボード化してください。',
-        category: 'aurora-rds'
-    },
-    {
-        label: '🔐 Aurora/RDS IAM 接続ステータス',
-        prompt: '接続中の Aurora/RDS の接続ステータス（エンジン種別・IAM認証状態・トークン残り有効期限・Read-Only保護状態）を確認してください。',
-        category: 'aurora-rds'
+const CHAT_STATE_STORAGE_PREFIX = 'ea_mcp_chat_state_v1';
+
+const getChatStorageKey = (user) => (
+    user?.id ? `${CHAT_STATE_STORAGE_PREFIX}_${user.id}` : CHAT_STATE_STORAGE_PREFIX
+);
+
+const readPersistedChatState = (storageKey) => {
+    try {
+        const raw = sessionStorage.getItem(storageKey) ||
+            (storageKey !== CHAT_STATE_STORAGE_PREFIX ? sessionStorage.getItem(CHAT_STATE_STORAGE_PREFIX) : null);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+        return null;
     }
-];
+};
+
+const writePersistedChatState = (storageKey, state) => {
+    try {
+        sessionStorage.setItem(storageKey, JSON.stringify(state));
+    } catch {
+        try {
+            const compactState = {
+                ...state,
+                allArtifacts: [],
+                messages: Array.isArray(state.messages)
+                    ? state.messages.map((m) => ({ ...m, artifacts: undefined }))
+                    : []
+            };
+            sessionStorage.setItem(storageKey, JSON.stringify(compactState));
+        } catch {
+            // sessionStorage unavailable or full
+        }
+    }
+};
+
+const clearPersistedChatState = (storageKey) => {
+    try {
+        sessionStorage.removeItem(storageKey);
+        sessionStorage.removeItem(CHAT_STATE_STORAGE_PREFIX);
+    } catch {
+        // ignore
+    }
+};
+
+const isHtmlPreviewCode = (codeStr = '') => (
+    codeStr.startsWith('<!DOCTYPE html') ||
+    codeStr.includes('<html') ||
+    codeStr.startsWith('<div class=') ||
+    codeStr.startsWith('<div id=') ||
+    codeStr.includes('cdn.tailwindcss.com')
+);
+
+const hasHtmlPreviewBlock = (text) => {
+    if (!text || typeof text !== 'string') return false;
+    const fenceRegex = /```([a-zA-Z0-9_-]*)[ \t]*\r?\n([\s\S]*?)(?:```|$)/g;
+    let match;
+    while ((match = fenceRegex.exec(text)) !== null) {
+        const lang = (match[1] || '').toLowerCase();
+        const body = (match[2] || '').replace(/\n$/, '');
+        if (lang === 'html' || lang === 'htm' || isHtmlPreviewCode(body)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+const DOMAIN_BADGE_LABELS = {
+    knowledge_base: '📚 ナレッジ',
+    aurora_rds: '🛡️ Aurora/RDS',
+    npb_baseball: '⚾ NPB',
+    digital_agency: '🏛️ 行政手続',
+    local_ai: '🤖 ローカルAI',
+    google_workspace: '📅 Workspace',
+    sales_forecast: '📊 売上分析',
+    hr_database: '👔 人事DB',
+    general: '🔧 汎用'
+};
 
 const normalizeToolName = (name) => {
     if (!name || typeof name !== 'string') return '';
@@ -89,26 +157,57 @@ const renderContextUsage = (usage) => {
 };
 
 // メモ化された個別チャットメッセージコンポーネント（親コンポーネントのタイマー更新等による再レンダリング・iframe再マウントを完全抑止）
-const ChatMessageItem = React.memo(({ msg, index, isCopied, onCopy, onReuse, onSaveToKnowledge, hasKnowledgeStoreCapability, onOpen }) => {
+const ChatMessageItem = React.memo(({
+    msg,
+    index,
+    isCopied,
+    onCopy,
+    onReuse,
+    onSaveToKnowledge,
+    hasKnowledgeStoreCapability,
+    capabilities,
+    isRepairing,
+    onRequestRepair,
+    onResumeFromCheckpoint,
+    isLoading,
+    onOpen
+}) => {
+    const containsHtmlBlock = useMemo(() => hasHtmlPreviewBlock(msg.text), [msg.text]);
+
     // Markdown components の参照同一性を保持し、iframeのアンマウント・再マウントを抑止
     const markdownComponents = useMemo(() => ({
         code({ node, inline, className, children, ...props }) {
             const match = /language-(\w+)/.exec(className || '');
             const codeStr = String(children).replace(/\n$/, '');
             const isHtmlBlock = (!inline && match && (match[1] === 'html' || match[1] === 'htm')) ||
-                                (!inline && (codeStr.startsWith('<!DOCTYPE html') || codeStr.includes('<html') || codeStr.startsWith('<div class=') || codeStr.startsWith('<div id=') || codeStr.includes('cdn.tailwindcss.com')));
+                                (!inline && isHtmlPreviewCode(codeStr));
             if (isHtmlBlock) {
                 return (
                     <HtmlPreviewCodeBlock
                         code={codeStr}
+                        capabilities={capabilities}
+                        taskId={msg.taskId || null}
+                        isRepairing={isRepairing}
                         onSaveToKnowledge={hasKnowledgeStoreCapability && onSaveToKnowledge ? (c) => onSaveToKnowledge(c, msg, index) : undefined}
                         onOpen={onOpen}
+                        onRequestRepair={onRequestRepair ? ({ taskId, error, brokenHtml }) => onRequestRepair(taskId, { renderError: error, brokenHtml, targetMsgId: msg.id }) : undefined}
                     />
                 );
             }
             return <code className={className} {...props}>{children}</code>;
         }
-    }), [onSaveToKnowledge, hasKnowledgeStoreCapability, onOpen, msg, index]);
+    }), [onSaveToKnowledge, hasKnowledgeStoreCapability, capabilities, isRepairing, onRequestRepair, onOpen, msg, index]);
+
+    const trimmedText = (msg.text || '').trim();
+    const canShowBottomKnowledgeButton = (
+        msg.role === 'model' &&
+        hasKnowledgeStoreCapability &&
+        onSaveToKnowledge &&
+        trimmedText &&
+        !trimmedText.startsWith('❌') &&
+        !trimmedText.startsWith('⚠️') &&
+        !containsHtmlBlock
+    );
 
     return (
         <div className={`flex gap-4 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
@@ -117,7 +216,7 @@ const ChatMessageItem = React.memo(({ msg, index, isCopied, onCopy, onReuse, onS
                 {msg.role === 'user' ? (
                     <span className="text-xs font-semibold">Me</span>
                 ) : (
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5" aria-hidden="true">
                         <path fillRule="evenodd" d="M12 2.25a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0V3a.75.75 0 01.75-.75zM7.5 12a4.5 4.5 0 119 0 4.5 4.5 0 01-9 0zM18.894 6.166a.75.75 0 00-1.06-1.06l-1.06 1.06a.75.75 0 101.06 1.06l1.06-1.06zM5.466 19.08a.75.75 0 01-1.06-1.06l1.06-1.06a.75.75 0 011.06 1.06l-1.06 1.06zM20.25 12a.75.75 0 01-.75.75h-1.5a.75.75 0 010-1.5h1.5a.75.75 0 01.75.75zM6.75 12a.75.75 0 01-.75.75h-1.5a.75.75 0 010-1.5h1.5a.75.75 0 01.75.75zM18.894 17.834a.75.75 0 10-1.06 1.06l1.06 1.06a.75.75 0 101.06-1.06l-1.06-1.06zM5.466 4.92a.75.75 0 001.06-1.06l-1.06-1.06a.75.75 0 00-1.06 1.06l1.06 1.06z" clipRule="evenodd" />
                     </svg>
                 )}
@@ -126,43 +225,49 @@ const ChatMessageItem = React.memo(({ msg, index, isCopied, onCopy, onReuse, onS
             {/* Bubble */}
             <div className={`group relative ${msg.role === 'user' ? 'max-w-[85%] sm:max-w-[75%] bg-indigo-600 text-white rounded-2xl rounded-tr-none px-4 py-3' : 'w-full bg-white border border-gray-200 text-gray-800 rounded-2xl rounded-tl-none p-5 sm:p-6'} text-[15px] leading-relaxed shadow-sm overflow-x-auto`}>
                 {msg.role === 'model' && (
-                    <button 
+                    <button
+                        type="button"
                         onClick={() => onCopy(msg.text, `model-${index}`)}
-                        className="absolute top-3 right-3 p-1.5 bg-gray-50 border border-gray-200 hover:bg-gray-100 text-gray-500 hover:text-indigo-600 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity shadow-sm z-10 flex items-center justify-center"
+                        className="absolute top-3 right-3 p-1.5 bg-gray-50 border border-gray-200 hover:bg-gray-100 text-gray-500 hover:text-indigo-600 rounded-lg opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity shadow-sm z-10 flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-indigo-400"
                         title="回答をコピー"
+                        aria-label="回答をコピー"
                     >
                         {isCopied ? (
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4 text-emerald-500">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4 text-emerald-500" aria-hidden="true">
                                 <path fillRule="evenodd" d="M19.916 4.626a.75.75 0 01.208 1.04l-9 13.5a.75.75 0 01-1.154.114l-6-6a.75.75 0 011.06-1.06l5.353 5.353 8.493-12.739a.75.75 0 011.04-.208z" clipRule="evenodd" />
                             </svg>
                         ) : (
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184" /></svg>
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184" /></svg>
                         )}
                     </button>
                 )}
                 {msg.role === 'user' && (
-                    <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity z-10">
-                        <button 
+                    <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity z-10">
+                        <button
+                            type="button"
                             onClick={() => onCopy(msg.text, `user-${index}`)}
-                            className="p-1.5 bg-indigo-700/90 hover:bg-indigo-800 text-indigo-100 hover:text-white rounded-lg border border-indigo-500/40 shadow-sm transition-all flex items-center justify-center"
+                            className="p-1.5 bg-indigo-700/90 hover:bg-indigo-800 text-indigo-100 hover:text-white rounded-lg border border-indigo-500/40 shadow-sm transition-all flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-white/60"
                             title="プロンプトをクリップボードにコピー"
+                            aria-label="プロンプトをクリップボードにコピー"
                         >
                             {isCopied ? (
-                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5 text-emerald-300">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true">
                                     <path fillRule="evenodd" d="M19.916 4.626a.75.75 0 01.208 1.04l-9 13.5a.75.75 0 01-1.154.114l-6-6a.75.75 0 011.06-1.06l5.353 5.353 8.493-12.739a.75.75 0 011.04-.208z" clipRule="evenodd" />
                                 </svg>
                             ) : (
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-3.5 h-3.5">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-3.5 h-3.5" aria-hidden="true">
                                     <path strokeLinecap="round" strokeLinejoin="round" d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184" />
                                 </svg>
                             )}
                         </button>
-                        <button 
+                        <button
+                            type="button"
                             onClick={() => onReuse(msg.text)}
-                            className="p-1.5 bg-indigo-700/90 hover:bg-indigo-800 text-indigo-100 hover:text-white rounded-lg border border-indigo-500/40 shadow-sm transition-all flex items-center justify-center"
+                            className="p-1.5 bg-indigo-700/90 hover:bg-indigo-800 text-indigo-100 hover:text-white rounded-lg border border-indigo-500/40 shadow-sm transition-all flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-white/60"
                             title="入力欄に再セットして編集"
+                            aria-label="入力欄に再セットして編集"
                         >
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-3.5 h-3.5">
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-3.5 h-3.5" aria-hidden="true">
                                 <path strokeLinecap="round" strokeLinejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487zm0 0L19.5 7.125" />
                             </svg>
                         </button>
@@ -181,17 +286,34 @@ const ChatMessageItem = React.memo(({ msg, index, isCopied, onCopy, onReuse, onS
                         </ReactMarkdown>
                     </div>
                 )}
+                {msg.role === 'model' && msg.hasCheckpoint && msg.taskId && (
+                    <div className="mt-3 pt-2.5 border-t border-red-100 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs text-gray-500">
+                            取得済みのMCPデータ（{msg.checkpointCount || 0}件）が保存されています
+                        </span>
+                        <button
+                            type="button"
+                            disabled={isLoading}
+                            onClick={() => onResumeFromCheckpoint?.(msg.taskId, { targetMsgId: msg.id })}
+                            className="px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed text-amber-800 border border-amber-300 text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-2xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+                            title="取得済みのMCPツール実行結果から、再クエリなしで回答・ダッシュボード生成を再開します"
+                        >
+                            <span aria-hidden="true">⚡</span>
+                            <span>取得済みMCPデータ（{msg.checkpointCount || 0}件）から途中再開（再クエリ不要）</span>
+                        </button>
+                    </div>
+                )}
                 {msg.role === 'model' && renderContextUsage(msg.usage)}
-                {msg.role === 'model' && hasKnowledgeStoreCapability && onSaveToKnowledge && msg.text && !msg.text.trim().startsWith('❌') && (
+                {canShowBottomKnowledgeButton && (
                     <div className="mt-3 pt-2.5 border-t border-gray-100 flex items-center justify-end">
                         <button
                             type="button"
                             onClick={() => onSaveToKnowledge(msg.text, msg, index)}
-                            className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-2xs"
-                            title="この分析結果をナレッジベース（経営会議ブリーフィング）に登録して全社・部門Podへ事前共有します"
+                            className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-2xs focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            title="この分析結果をナレッジベースに保存して共有します"
                         >
-                            <span>📚</span>
-                            <span>経営会議ブリーフィング（ナレッジ）に登録</span>
+                            <span aria-hidden="true">📚</span>
+                            <span>ナレッジに保存</span>
                         </button>
                     </div>
                 )}
@@ -204,20 +326,33 @@ const ChatMessageItem = React.memo(({ msg, index, isCopied, onCopy, onReuse, onS
 const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCancel }) => {
     const [elapsedTime, setElapsedTime] = useState(0);
     const [serverProgress, setServerProgress] = useState('');
+    const [serverPhase, setServerPhase] = useState('pending');
     const isCancelledRef = useRef(false);
 
     useEffect(() => {
+        isCancelledRef.current = false;
         const startTime = Date.now();
         const timer = setInterval(() => {
             setElapsedTime(Math.floor((Date.now() - startTime) / 1000));
         }, 1000);
 
-        const pollTimer = setInterval(async () => {
+        let pollTimer = null;
+        const pollTask = async () => {
             if (isCancelledRef.current) return;
             try {
                 const res = await fetch(`/api/mcp/tasks/${taskId}`);
+                if (res.status === 404 || res.status === 403) {
+                    clearInterval(timer);
+                    if (pollTimer) clearInterval(pollTimer);
+                    onError('タスクが見つからないか、アクセス権限がありません', { taskId });
+                    return;
+                }
                 if (!res.ok) return;
                 const taskData = await res.json();
+
+                if (taskData.phase) {
+                    setServerPhase(taskData.phase);
+                }
 
                 if (taskData.status === 'running' || taskData.status === 'pending') {
                     if (taskData.progress) {
@@ -225,25 +360,36 @@ const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCance
                     }
                 } else if (taskData.status === 'completed') {
                     clearInterval(timer);
-                    clearInterval(pollTimer);
-                    onComplete(taskData.result || {});
+                    if (pollTimer) clearInterval(pollTimer);
+                    const resultPayload = taskData.result || {};
+                    onComplete({
+                        ...resultPayload,
+                        taskId: resultPayload.taskId || taskData.taskId || taskId
+                    });
                 } else if (taskData.status === 'failed') {
                     clearInterval(timer);
-                    clearInterval(pollTimer);
-                    onError(taskData.error || 'タスクの実行に失敗しました');
+                    if (pollTimer) clearInterval(pollTimer);
+                    onError(taskData.error || 'タスクの実行に失敗しました', {
+                        taskId: taskData.taskId || taskId,
+                        hasCheckpoint: Boolean(taskData.hasCheckpoint),
+                        checkpointCount: Number(taskData.checkpointCount || 0)
+                    });
                 } else if (taskData.status === 'cancelled') {
                     clearInterval(timer);
-                    clearInterval(pollTimer);
+                    if (pollTimer) clearInterval(pollTimer);
                     onCancel();
                 }
             } catch (e) {
                 console.error('[TaskProgressIndicator] Polling error:', e);
             }
-        }, 1500);
+        };
+
+        pollTask();
+        pollTimer = setInterval(pollTask, 1500);
 
         return () => {
             clearInterval(timer);
-            clearInterval(pollTimer);
+            if (pollTimer) clearInterval(pollTimer);
         };
     }, [taskId, onComplete, onError, onCancel]);
 
@@ -252,12 +398,16 @@ const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCance
         onCancel();
     };
 
-    // 経過秒数（elapsedTime）とサーバー報告（serverProgress）を組み合わせた動的フェーズ推定
+    // 経過秒数（elapsedTime）とサーバー報告（serverProgress / serverPhase）を組み合わせた動的フェーズ推定
     const isRetrying = serverProgress.includes('再試行') || serverProgress.includes('⚠️');
 
     // プログレスバーの自然な進捗計算（通常120〜180秒完走を見据えて滑らかに進行）
     let percent = 5;
-    if (elapsedTime <= 20) {
+    if (serverPhase === 'synthesizing') {
+        percent = Math.min(96, 60 + Math.floor((elapsedTime / 60) * 30));
+    } else if (serverPhase === 'data_fetched') {
+        percent = 55;
+    } else if (elapsedTime <= 20) {
         percent = 5 + Math.floor((elapsedTime / 20) * 20); // 5% -> 25%
     } else if (elapsedTime <= 60) {
         percent = 25 + Math.floor(((elapsedTime - 20) / 40) * 30); // 25% -> 55%
@@ -273,12 +423,18 @@ const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCance
     let phaseTitle = '分析計画立案';
     let fallbackMsg = 'AIモデルがリクエストを解析し、データ参照計画を立案中...';
 
-    if (serverProgress.includes('ツール') || serverProgress.includes('クエリ') || serverProgress.includes('検索') || serverProgress.includes('照会') || (elapsedTime > 20 && elapsedTime <= 70 && !serverProgress.includes('ダッシュボード') && !serverProgress.includes('HTML'))) {
-        currentStep = 2;
-        phaseIcon = '🔍';
-        phaseTitle = 'MCPデータ照会';
-        fallbackMsg = '対象データベースへクエリを発行し、必要な実データを取得照会中...';
-    } else if (serverProgress.includes('解析') || serverProgress.includes('Chart.js') || serverProgress.includes('Tailwind') || serverProgress.includes('ダッシュボード') || serverProgress.includes('合成') || serverProgress.includes('出力') || serverProgress.includes('HTML') || elapsedTime > 70) {
+    if (
+        serverPhase === 'synthesizing' ||
+        serverProgress.includes('解析') ||
+        serverProgress.includes('Chart.js') ||
+        serverProgress.includes('Tailwind') ||
+        serverProgress.includes('ダッシュボード') ||
+        serverProgress.includes('合成') ||
+        serverProgress.includes('修復') ||
+        serverProgress.includes('出力') ||
+        serverProgress.includes('HTML') ||
+        elapsedTime > 70
+    ) {
         currentStep = 3;
         phaseIcon = '📊';
         phaseTitle = 'ダッシュボード構築';
@@ -287,6 +443,19 @@ const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCance
         } else {
             fallbackMsg = '取得した実データを分析し、比較チャート・テーブル構造を設計中...';
         }
+    } else if (
+        serverPhase === 'fetching_data' ||
+        serverPhase === 'data_fetched' ||
+        serverProgress.includes('ツール') ||
+        serverProgress.includes('クエリ') ||
+        serverProgress.includes('検索') ||
+        serverProgress.includes('照会') ||
+        (elapsedTime > 20 && elapsedTime <= 70)
+    ) {
+        currentStep = 2;
+        phaseIcon = '🔍';
+        phaseTitle = 'MCPデータ照会';
+        fallbackMsg = '対象データベースへクエリを発行し、必要な実データを取得照会中...';
     }
 
     if (isRetrying) {
@@ -378,8 +547,13 @@ const TaskProgressIndicator = React.memo(({ taskId, onComplete, onError, onCance
     );
 });
 
-const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) => {
-    const [messages, setMessages] = useState([]);
+const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport = null }) => {
+    const storageKey = useMemo(() => getChatStorageKey(user), [user]);
+    const initialPersistedRef = useRef(readPersistedChatState(getChatStorageKey(user)));
+
+    const [messages, setMessages] = useState(() => (
+        Array.isArray(initialPersistedRef.current?.messages) ? initialPersistedRef.current.messages : []
+    ));
     const [activeBriefingReport, setActiveBriefingReport] = useState(initialBriefingReport || null);
     const hasKnowledgeStoreCapability = Array.isArray(capabilities) && capabilities.includes('capability:knowledge-store');
 
@@ -388,22 +562,101 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
             setActiveBriefingReport(initialBriefingReport);
         }
     }, [initialBriefingReport]);
-    const [previousInteractionId, setPreviousInteractionId] = useState(null);
-    const [environmentId, setEnvironmentId] = useState(null);
+
+    const [previousInteractionId, setPreviousInteractionId] = useState(() => (
+        initialPersistedRef.current?.previousInteractionId || null
+    ));
+    const [environmentId, setEnvironmentId] = useState(() => (
+        initialPersistedRef.current?.environmentId || null
+    ));
     const [input, setInput] = useState('');
-    const [isLoading, setIsLoading] = useState(false);
-    const [currentTaskId, setCurrentTaskId] = useState(null);
+    const [currentTaskId, setCurrentTaskId] = useState(() => (
+        initialPersistedRef.current?.currentTaskId || null
+    ));
+    const [isLoading, setIsLoading] = useState(() => (
+        Boolean(initialPersistedRef.current?.currentTaskId)
+    ));
+    const [repairingTaskId, setRepairingTaskId] = useState(null);
+    const repairTargetMsgIdRef = useRef(null);
+    const currentTaskIdRef = useRef(currentTaskId);
+    const isLoadingRef = useRef(isLoading);
+    useEffect(() => {
+        currentTaskIdRef.current = currentTaskId;
+    }, [currentTaskId]);
+    useEffect(() => {
+        isLoadingRef.current = isLoading;
+    }, [isLoading]);
     
     // Artifact Viewer State
     const [activeArtifact, setActiveArtifact] = useState(null); // The artifact to display on the right pane
-    const [allArtifacts, setAllArtifacts] = useState([]);
+    const [allArtifacts, setAllArtifacts] = useState(() => (
+        Array.isArray(initialPersistedRef.current?.allArtifacts) ? initialPersistedRef.current.allArtifacts : []
+    ));
     const [quickPrompts, setQuickPrompts] = useState([]);
     const [copiedId, setCopiedId] = useState(null);
 
     // MCP Meta Information & Dynamic Pipeline State
     const [metaData, setMetaData] = useState(null); // { servers, totalServers, totalTools, userRole, auroraRdsStatus }
-    const [selectedDomain, setSelectedDomain] = useState('auto'); // 'auto' | domain id
+    const [selectedDomain, setSelectedDomain] = useState(() => (
+        initialPersistedRef.current?.selectedDomain || 'auto'
+    )); // 'auto' | domain id
     const [isLoadingMeta, setIsLoadingMeta] = useState(false);
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [isPromptPopoverOpen, setIsPromptPopoverOpen] = useState(false);
+    const promptPopoverRef = useRef(null);
+
+    // user?.id が後から届いた場合（未操作時のみ）ユーザー固有ストレージから再復元
+    const lastHydratedKeyRef = useRef(storageKey);
+    useEffect(() => {
+        if (lastHydratedKeyRef.current !== storageKey) {
+            lastHydratedKeyRef.current = storageKey;
+            const persisted = readPersistedChatState(storageKey);
+            if (persisted && messages.length === 0 && !currentTaskId) {
+                if (Array.isArray(persisted.messages)) setMessages(persisted.messages);
+                if (persisted.previousInteractionId) setPreviousInteractionId(persisted.previousInteractionId);
+                if (persisted.environmentId) setEnvironmentId(persisted.environmentId);
+                if (Array.isArray(persisted.allArtifacts)) setAllArtifacts(persisted.allArtifacts);
+                if (persisted.selectedDomain) setSelectedDomain(persisted.selectedDomain);
+                if (persisted.currentTaskId) {
+                    setCurrentTaskId(persisted.currentTaskId);
+                    setIsLoading(true);
+                }
+            }
+        }
+    }, [storageKey, messages.length, currentTaskId]);
+
+    // sessionStorage への状態永続化
+    useEffect(() => {
+        writePersistedChatState(storageKey, {
+            messages,
+            currentTaskId,
+            previousInteractionId,
+            environmentId,
+            allArtifacts,
+            selectedDomain
+        });
+    }, [storageKey, messages, currentTaskId, previousInteractionId, environmentId, allArtifacts, selectedDomain]);
+
+    // ポップオーバー外クリック・Escapeキー閉じ制御
+    useEffect(() => {
+        if (!isPromptPopoverOpen) return;
+        const handleOutside = (e) => {
+            if (promptPopoverRef.current && !promptPopoverRef.current.contains(e.target)) {
+                setIsPromptPopoverOpen(false);
+            }
+        };
+        const handleEsc = (e) => {
+            if (e.key === 'Escape') {
+                setIsPromptPopoverOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handleOutside);
+        document.addEventListener('keydown', handleEsc);
+        return () => {
+            document.removeEventListener('mousedown', handleOutside);
+            document.removeEventListener('keydown', handleEsc);
+        };
+    }, [isPromptPopoverOpen]);
 
     // Aurora / RDS (IAM 認証) 接続状態の導出
     const auroraRdsInfo = useMemo(() => {
@@ -440,24 +693,43 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
         };
     }, [metaData]);
 
-    // 既存クイックプロンプトと Aurora / RDS 向け分析クイックプロンプトを統合
-    const mergedQuickPrompts = useMemo(() => {
-        const base = Array.isArray(quickPrompts) ? quickPrompts : [];
-        const existingLabels = new Set(base.map((p) => p?.label).filter(Boolean));
-        const auroraExtras = AURORA_RDS_QUICK_PROMPTS.filter((p) => !existingLabels.has(p.label));
-        return auroraRdsInfo.connected ? [...auroraExtras, ...base] : [...base, ...auroraExtras];
-    }, [quickPrompts, auroraRdsInfo.connected]);
+    const pipelineOptions = useMemo(() => {
+        const servers = Array.isArray(metaData?.servers) ? metaData.servers : [];
+        const byDomain = new Map();
+        for (const s of servers) {
+            const rawDomain = s.domain || s.domain_key || s.id;
+            if (!rawDomain) continue;
+            const domain = normalizePromptDomain(rawDomain) || rawDomain;
+            const isAurora = isAuroraRdsServer(s);
+            const isRo = isServerReadOnly(s);
+            if (!byDomain.has(domain)) {
+                byDomain.set(domain, {
+                    domain,
+                    label: s.category || s.name || domain,
+                    icon: s.icon || (isAurora ? '🛡️' : '🔌'),
+                    toolCount: Number(s.toolCount || 0),
+                    isAurora,
+                    isRo
+                });
+            } else {
+                const existing = byDomain.get(domain);
+                existing.toolCount += Number(s.toolCount || 0);
+                existing.isAurora = existing.isAurora || isAurora;
+                existing.isRo = existing.isRo && isRo;
+            }
+        }
+        return Array.from(byDomain.values());
+    }, [metaData]);
 
-    const handleSelectQuickPrompt = useCallback((item) => {
-        if (!item?.prompt) return;
-        setInput(item.prompt);
-        if (item.category === 'aurora-rds' && auroraRdsInfo.primaryDomain) {
-            setSelectedDomain(auroraRdsInfo.primaryDomain);
-        }
-        if (inputRef.current) {
-            inputRef.current.focus();
-        }
-    }, [auroraRdsInfo.primaryDomain]);
+    // System Settings の Quick Prompts と完全同期（勝手な組み込みプロンプトを混入させない）
+    const mergedQuickPrompts = useMemo(() => (
+        buildMergedQuickPrompts(quickPrompts)
+    ), [quickPrompts]);
+
+    // 選択中のパイプラインドメインに応じて連動絞り込み
+    const filteredPrompts = useMemo(() => (
+        filterPromptsForDomain(mergedQuickPrompts, selectedDomain)
+    ), [mergedQuickPrompts, selectedDomain]);
 
     // Save to Knowledge Modal State
     const [saveKnowledgeModalOpen, setSaveKnowledgeModalOpen] = useState(false);
@@ -572,10 +844,10 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
         });
     }, [scrollToBottom]);
 
-    const fetchMcpMetadata = async () => {
+    const fetchMcpMetadata = useCallback(async () => {
         setIsLoadingMeta(true);
         try {
-            const res = await fetch('/api/mcp/meta');
+            const res = await fetch('/api/mcp/meta', { cache: 'no-store' });
             if (res.ok) {
                 const data = await res.json();
                 setMetaData(data);
@@ -586,26 +858,117 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
         } finally {
             setIsLoadingMeta(false);
         }
-    };
+    }, []);
 
-    const fetchQuickPrompts = async () => {
+    const fetchQuickPrompts = useCallback(async () => {
         try {
-            const res = await fetch('/api/config');
+            const res = await fetch('/api/config', { cache: 'no-store' });
             if (res.ok) {
                 const data = await res.json();
-                if (data.mcpQuickPrompts && Array.isArray(data.mcpQuickPrompts)) {
+                if (Array.isArray(data.mcpQuickPrompts)) {
                     setQuickPrompts(data.mcpQuickPrompts);
                 }
             }
         } catch (e) {
             console.error('Failed to fetch config for quick prompts:', e);
         }
-    };
+    }, []);
 
     useEffect(() => {
         fetchMcpMetadata();
         fetchQuickPrompts();
-    }, []);
+    }, [fetchMcpMetadata, fetchQuickPrompts]);
+
+    // ウィンドウ復帰時に System Settings 変更（Quick Prompts 削除・追加等）を自動同期
+    useEffect(() => {
+        const handleSync = () => {
+            if (document.visibilityState === 'visible') {
+                fetchQuickPrompts();
+                fetchMcpMetadata();
+            }
+        };
+        const handleFocus = () => {
+            fetchQuickPrompts();
+            fetchMcpMetadata();
+        };
+        window.addEventListener('focus', handleFocus);
+        document.addEventListener('visibilitychange', handleSync);
+        return () => {
+            window.removeEventListener('focus', handleFocus);
+            document.removeEventListener('visibilitychange', handleSync);
+        };
+    }, [fetchQuickPrompts, fetchMcpMetadata]);
+
+    // 最新設定の再読み込み＆初期状態へのリセット
+    const handleResetAndRefresh = useCallback(async () => {
+        if (isRefreshing) return;
+        setIsRefreshing(true);
+        try {
+            const activeId = currentTaskIdRef.current;
+            if (activeId) {
+                fetch(`/api/mcp/tasks/${activeId}/cancel`, { method: 'POST' }).catch(() => {});
+            }
+            setMessages([]);
+            setAllArtifacts([]);
+            setActiveArtifact(null);
+            setPreviousInteractionId(null);
+            setEnvironmentId(null);
+            setCurrentTaskId(null);
+            setIsLoading(false);
+            setRepairingTaskId(null);
+            repairTargetMsgIdRef.current = null;
+            setInput('');
+            setSelectedDomain('auto');
+            setIsPromptPopoverOpen(false);
+            clearPersistedChatState(storageKey);
+
+            await Promise.all([fetchMcpMetadata(), fetchQuickPrompts()]);
+            setToastMessage('🔄 最新の設定を読み込み、初期状態に戻しました');
+            setTimeout(() => setToastMessage(''), 3000);
+        } finally {
+            setIsRefreshing(false);
+        }
+    }, [isRefreshing, storageKey, fetchMcpMetadata, fetchQuickPrompts]);
+
+    // マウント時に currentTaskId が無い場合でも実行中タスクを自動復帰
+    useEffect(() => {
+        if (currentTaskIdRef.current) return;
+        let cancelled = false;
+        const recoverActiveTask = async () => {
+            try {
+                const res = await fetch('/api/mcp/tasks/active');
+                if (!res.ok || cancelled) return;
+                const data = await res.json();
+                const activeTask = data?.activeTask;
+                if (!activeTask?.taskId || cancelled || currentTaskIdRef.current) return;
+
+                if (activeTask.prompt) {
+                    setMessages(prev => {
+                        const lastUserMsg = [...prev].reverse().find(m => m.role === 'user');
+                        if (lastUserMsg && lastUserMsg.text === activeTask.prompt) {
+                            return prev;
+                        }
+                        return [...prev, {
+                            id: `user-active-${activeTask.taskId}`,
+                            role: 'user',
+                            text: activeTask.prompt
+                        }];
+                    });
+                }
+                if (activeTask.pipelineDomain && selectedDomain === 'auto') {
+                    setSelectedDomain(normalizePromptDomain(activeTask.pipelineDomain) || activeTask.pipelineDomain);
+                }
+                setCurrentTaskId(activeTask.taskId);
+                setIsLoading(true);
+            } catch (e) {
+                console.warn('[MCP Client] Failed to check active tasks:', e);
+            }
+        };
+        recoverActiveTask();
+        return () => {
+            cancelled = true;
+        };
+    }, [storageKey]);
 
     const prevMessageCountRef = useRef(0);
     useEffect(() => {
@@ -623,25 +986,39 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
 
     // タスク完了ハンドラ（子コンポーネントの自律ポーリング完了時にのみ1回だけ発火）
     const handleTaskComplete = useCallback((res) => {
+        const completedTaskId = res?.taskId || currentTaskIdRef.current || null;
+        const replaceTargetId = repairTargetMsgIdRef.current;
+        repairTargetMsgIdRef.current = null;
+
         setIsLoading(false);
         setCurrentTaskId(null);
+        setRepairingTaskId(null);
 
         if (res?.interactionId) setPreviousInteractionId(res.interactionId);
         if (res?.environmentId) setEnvironmentId(res.environmentId);
 
-        const replyText = res?.reply?.trim() || 
-            (res?.artifacts && res.artifacts.length > 0 
-                ? "データの取得は完了しましたが、回答テキストが空でした。アーティファクトパネルより取得データをご確認ください。" 
+        const replyText = res?.reply?.trim() ||
+            (res?.artifacts && res.artifacts.length > 0
+                ? "データの取得は完了しましたが、回答テキストが空でした。アーティファクトパネルより取得データをご確認ください。"
                 : "タスクの処理が完了しました。");
-        setMessages(prev => [...prev, {
-            id: `model-${Date.now()}`,
+
+        const modelMessage = {
+            id: replaceTargetId || `model-${Date.now()}`,
             role: 'model',
             text: replyText,
+            taskId: completedTaskId,
             usage: res?.usageMetadata,
             model: res?.model,
             durationSeconds: res?.durationSeconds,
             artifacts: res?.artifacts
-        }]);
+        };
+
+        setMessages(prev => {
+            if (replaceTargetId && prev.some(m => m.id === replaceTargetId)) {
+                return prev.map(m => (m.id === replaceTargetId ? modelMessage : m));
+            }
+            return [...prev, modelMessage];
+        });
 
         if (res?.artifacts && res.artifacts.length > 0) {
             const newArtifacts = res.artifacts.map((art, idx) => ({
@@ -657,45 +1034,99 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
     }, []);
 
     // タスクエラーハンドラ
-    const handleTaskError = useCallback((errorMsg) => {
+    const handleTaskError = useCallback((errorMsg, meta = {}) => {
         setIsLoading(false);
         setCurrentTaskId(null);
+        setRepairingTaskId(null);
+        repairTargetMsgIdRef.current = null;
         setMessages(prev => [...prev, {
             id: `err-${Date.now()}`,
             role: 'model',
-            text: `❌ エラー: ${errorMsg || 'タスクの実行に失敗しました'}`
+            text: `❌ エラー: ${errorMsg || 'タスクの実行に失敗しました'}`,
+            taskId: meta?.taskId || null,
+            hasCheckpoint: Boolean(meta?.hasCheckpoint),
+            checkpointCount: Number(meta?.checkpointCount || 0)
         }]);
     }, []);
 
     // タスク中断ハンドラ
     const handleTaskCancel = useCallback(async () => {
-        if (currentTaskId) {
+        const activeId = currentTaskIdRef.current;
+        if (activeId) {
             try {
-                await fetch(`/api/mcp/tasks/${currentTaskId}/cancel`, { method: 'POST' });
+                await fetch(`/api/mcp/tasks/${activeId}/cancel`, { method: 'POST' });
             } catch (e) {
                 console.error("Cancel task error:", e);
             }
         }
         setIsLoading(false);
         setCurrentTaskId(null);
+        setRepairingTaskId(null);
+        repairTargetMsgIdRef.current = null;
         setMessages(prev => [...prev, {
             id: `cancel-${Date.now()}`,
             role: 'model',
             text: "⚠️ タスクの実行がユーザーにより中断されました。"
         }]);
-    }, [currentTaskId]);
+    }, []);
 
-    const handleSend = async () => {
-        const textToSend = input.trim();
-        if (!textToSend) return;
+    // チェックポイント途中再開 / Sandbox HTML 再レンダリング修復
+    const handleResumeFromCheckpoint = useCallback(async (targetTaskId, { renderError, brokenHtml, targetMsgId } = {}) => {
+        if (!targetTaskId || isLoadingRef.current) return;
+
+        setRepairingTaskId(targetTaskId);
+        repairTargetMsgIdRef.current = targetMsgId || null;
+        setIsLoading(true);
+
+        try {
+            const response = await fetch(`/api/mcp/tasks/${targetTaskId}/resume`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    renderError: renderError || undefined,
+                    brokenHtml: brokenHtml || undefined
+                })
+            });
+
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error(errData.error || `HTTP Error ${response.status}`);
+            }
+
+            const data = await response.json();
+            if (data.taskId) {
+                setCurrentTaskId(data.taskId);
+            } else {
+                throw new Error('再開タスクIDが返却されませんでした');
+            }
+        } catch (error) {
+            console.error('Resume from checkpoint error:', error);
+            setIsLoading(false);
+            setRepairingTaskId(null);
+            repairTargetMsgIdRef.current = null;
+            setMessages(prev => [...prev, {
+                id: `err-${Date.now()}`,
+                role: 'model',
+                text: `❌ 途中再開エラー: ${error.message || 'チェックポイントからの再開に失敗しました'}`
+            }]);
+        }
+    }, []);
+
+    const sendPromptText = useCallback(async (rawText, { overrideDomain, clearInput = false } = {}) => {
+        const textToSend = (rawText || '').trim();
+        if (!textToSend || isLoadingRef.current) return;
 
         const userMessage = { id: `user-${Date.now()}`, role: 'user', text: textToSend };
         setMessages(prev => [...prev, userMessage]);
-        setInput('');
+        if (clearInput) {
+            setInput('');
+        }
         setIsLoading(true);
         if (inputRef.current) {
             inputRef.current.focus();
         }
+
+        const effectiveDomain = overrideDomain || selectedDomain;
 
         try {
             const enrichedMessage = activeBriefingReport
@@ -710,7 +1141,7 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                     message: enrichedMessage,
                     previous_interaction_id: previousInteractionId,
                     environment_id: environmentId,
-                    pipelineDomain: selectedDomain === 'auto' ? undefined : selectedDomain
+                    pipelineDomain: effectiveDomain === 'auto' ? undefined : effectiveDomain
                 })
             });
 
@@ -732,6 +1163,7 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                         id: `model-${Date.now()}`,
                         role: 'model',
                         text: data.reply,
+                        taskId: null,
                         usage: data.usageMetadata,
                         model: data.model,
                         durationSeconds: data.durationSeconds,
@@ -739,14 +1171,61 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                     }]);
                 }
             }
-
         } catch (error) {
             console.error("MCP Chat Error:", error);
             setIsLoading(false);
             setCurrentTaskId(null);
             setMessages(prev => [...prev, { id: `err-${Date.now()}`, role: 'model', text: `❌ Error: ${error.message}` }]);
         }
-    };
+    }, [activeBriefingReport, previousInteractionId, environmentId, selectedDomain]);
+
+    const handleSend = useCallback(() => {
+        sendPromptText(input, { clearInput: true });
+    }, [input, sendPromptText]);
+
+    // 入力欄へのセットのみ（編集用 ✏️ ボタン用 & 実行中セーフティ用）
+    const handlePopulatePromptToInput = useCallback((item) => {
+        if (!item?.prompt) return;
+        setInput(item.prompt);
+        setIsPromptPopoverOpen(false);
+        const itemDomain = inferPromptDomain(item);
+        if (selectedDomain === 'auto' && itemDomain !== 'general') {
+            const matchedOption = pipelineOptions.find(opt => opt.domain === itemDomain);
+            if (matchedOption) {
+                setSelectedDomain(matchedOption.domain);
+            } else if (itemDomain === 'aurora_rds' && auroraRdsInfo.primaryDomain) {
+                setSelectedDomain(auroraRdsInfo.primaryDomain);
+            }
+        }
+        if (inputRef.current) {
+            inputRef.current.focus();
+        }
+    }, [selectedDomain, pipelineOptions, auroraRdsInfo.primaryDomain]);
+
+    // ワンクリック即時実行（実行中は安全のため入力欄セットのみ）
+    const executePromptDirectly = useCallback((item) => {
+        if (!item?.prompt) return;
+        setIsPromptPopoverOpen(false);
+        if (isLoadingRef.current) {
+            handlePopulatePromptToInput(item);
+            return;
+        }
+        const itemDomain = inferPromptDomain(item);
+        let overrideDomain = selectedDomain;
+        if (selectedDomain === 'auto' && itemDomain !== 'general') {
+            const matchedOption = pipelineOptions.find(opt => opt.domain === itemDomain);
+            if (matchedOption) {
+                setSelectedDomain(matchedOption.domain);
+                overrideDomain = matchedOption.domain;
+            } else if (itemDomain === 'aurora_rds' && auroraRdsInfo.primaryDomain) {
+                setSelectedDomain(auroraRdsInfo.primaryDomain);
+                overrideDomain = auroraRdsInfo.primaryDomain;
+            } else {
+                overrideDomain = itemDomain;
+            }
+        }
+        sendPromptText(item.prompt, { overrideDomain });
+    }, [selectedDomain, pipelineOptions, auroraRdsInfo.primaryDomain, handlePopulatePromptToInput, sendPromptText]);
 
     const handleKeyDown = (e) => {
         if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
@@ -823,7 +1302,7 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                             </svg>
                         </div>
                         <h1 className="font-semibold text-gray-800 whitespace-nowrap">MCP Client</h1>
-                        <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full border border-indigo-100">v1.1.0</span>
+                        <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full border border-indigo-100">v1.2.0</span>
                         {metaData && (
                             <div className="flex items-center gap-1.5 ml-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-medium shadow-2xs whitespace-nowrap" title="ZTA-MCP-GATEWAY より取得した最新メタ情報">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -848,31 +1327,28 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                     </div>
                     <div className="flex items-center gap-3">
                         {allArtifacts.length > 0 && !activeArtifact && (
-                            <button 
+                            <button
+                                type="button"
                                 onClick={() => setActiveArtifact(allArtifacts[allArtifacts.length - 1])}
-                                className="text-xs text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
+                                className="text-xs text-indigo-600 hover:text-indigo-800 flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-indigo-400 rounded px-1.5 py-1"
                             >
                                 <span>View Artifacts</span>
-                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4"><path fillRule="evenodd" d="M3 10a.75.75 0 01.75-.75h10.638L10.23 5.29a.75.75 0 111.04-1.08l5.5 5.25a.75.75 0 010 1.08l-5.5 5.25a.75.75 0 11-1.04-1.08l4.158-3.96H3.75A.75.75 0 013 10z" clipRule="evenodd" /></svg>
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true"><path fillRule="evenodd" d="M3 10a.75.75 0 01.75-.75h10.638L10.23 5.29a.75.75 0 111.04-1.08l5.5 5.25a.75.75 0 010 1.08l-5.5 5.25a.75.75 0 11-1.04-1.08l4.158-3.96H3.75A.75.75 0 013 10z" clipRule="evenodd" /></svg>
                             </button>
                         )}
-                        {messages.length > 0 && (
-                            <button 
-                                onClick={() => { 
-                                    setMessages([]); 
-                                    setAllArtifacts([]); 
-                                    setActiveArtifact(null); 
-                                    setPreviousInteractionId(null);
-                                    setEnvironmentId(null);
-                                }}
-                                className="text-gray-400 hover:text-red-500 transition-colors tooltip"
-                                title="Clear Chat History"
-                            >
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5">
-                                    <path strokeLinecap="round" strokeLinejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" />
-                                </svg>
-                            </button>
-                        )}
+                        <button
+                            type="button"
+                            onClick={handleResetAndRefresh}
+                            disabled={isRefreshing}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white hover:bg-indigo-50 hover:border-indigo-200 text-xs font-medium text-gray-600 hover:text-indigo-700 transition-colors shadow-2xs disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            title="最新のQuick Prompts・MCP接続設定を再読み込みし、チャットを初期状態に戻します"
+                            aria-label="更新・初期状態に戻す"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.75} stroke="currentColor" className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-indigo-600' : ''}`} aria-hidden="true">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99" />
+                            </svg>
+                            <span>更新・初期化</span>
+                        </button>
                     </div>
                 </div>
 
@@ -882,39 +1358,96 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                     className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-6 bg-gray-50/50 scrollbar-thin"
                 >
                     {messages.length === 0 && (
-                        <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto animate-fadeIn">
-                            <div className="w-16 h-16 bg-white border border-gray-200 rounded-2xl flex items-center justify-center shadow-sm mb-6">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8 text-indigo-500">
+                        <div className="min-h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto py-4 animate-fadeIn">
+                            <div className="w-14 h-14 bg-white border border-gray-200 rounded-2xl flex items-center justify-center shadow-sm mb-4">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-7 h-7 text-indigo-500" aria-hidden="true">
                                     <path strokeLinecap="round" strokeLinejoin="round" d="M14.25 9.75L16.5 12l-2.25 2.25m-4.5 0L7.5 12l2.25-2.25M6 20.25h12A2.25 2.25 0 0020.25 18V6A2.25 2.25 0 0018 3.75H6A2.25 2.25 0 003.75 6v12A2.25 2.25 0 006 20.25z" />
                                 </svg>
                             </div>
-                            <h2 className="text-xl font-semibold text-gray-800 mb-2">MCP Agent</h2>
-                            <p className="text-sm text-gray-500 mb-5">
-                                Connect to any external tools using Model Context Protocol. Ask me to monitor your servers, fetch data, or interact with external systems.
+                            <h2 className="text-xl font-semibold text-gray-800 mb-2">MCP AIエージェント</h2>
+                            <p className="text-sm text-gray-500 mb-4 max-w-lg">
+                                ZTAゲートウェイ経由で接続されたMCPサーバーと連携し、データ照会・クロス集計・インタラクティブな分析ダッシュボードを作成します。
                             </p>
                             {auroraRdsInfo.connected && (
-                                <div className="mb-5 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-teal-50/80 border border-teal-200 text-teal-800 text-xs font-medium shadow-2xs">
+                                <div className="mb-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-teal-50/80 border border-teal-200 text-teal-800 text-xs font-medium shadow-2xs">
                                     <span>🛡️ Aurora/RDS IAM 保護が有効です</span>
                                     <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-white border border-teal-200 text-teal-700">
                                         {auroraRdsInfo.authModeLabel} / {auroraRdsInfo.isReadOnly ? 'Read-Only' : 'Read/Write'}
                                     </span>
                                 </div>
                             )}
-                            <div className="flex flex-wrap gap-2 justify-center">
-                                {mergedQuickPrompts.map((item, idx) => (
-                                    <button 
-                                        key={idx}
-                                        onClick={() => handleSelectQuickPrompt(item)} 
-                                        className={`text-xs px-3 py-1.5 rounded-full transition-colors shadow-sm border ${
-                                            item.category === 'aurora-rds'
-                                                ? 'bg-teal-50/70 border-teal-200 text-teal-800 hover:bg-teal-100/80 hover:border-teal-300 font-medium'
-                                                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50 hover:border-gray-300'
+
+                            {/* Welcome Pipeline Filter Pills */}
+                            {pipelineOptions.length > 0 && (
+                                <div className="flex flex-wrap items-center justify-center gap-1.5 mb-4" role="group" aria-label="パイプライン絞り込み">
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedDomain('auto')}
+                                        className={`text-[11px] px-2.5 py-1 rounded-lg border font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                            selectedDomain === 'auto'
+                                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                                : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
                                         }`}
                                     >
-                                        {item.label}
+                                        ⚡ すべて (自動判定)
                                     </button>
-                                ))}
+                                    {pipelineOptions.map((opt) => (
+                                        <button
+                                            key={opt.domain}
+                                            type="button"
+                                            onClick={() => setSelectedDomain(selectedDomain === opt.domain ? 'auto' : opt.domain)}
+                                            className={`text-[11px] px-2.5 py-1 rounded-lg border font-medium transition-colors flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                                selectedDomain === opt.domain
+                                                    ? (opt.isAurora
+                                                        ? 'bg-teal-600 text-white border-teal-600 shadow-xs'
+                                                        : 'bg-indigo-600 text-white border-indigo-600 shadow-xs')
+                                                    : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                                            }`}
+                                        >
+                                            <span>{opt.icon}</span>
+                                            <span>{opt.label}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+
+                            {/* One-click Quick Prompt Chips */}
+                            <div className="flex flex-wrap gap-2 justify-center">
+                                {filteredPrompts.map((item, idx) => {
+                                    const isAuroraPrompt = item.domain === 'aurora_rds' || item.category === 'aurora-rds';
+                                    return (
+                                        <div
+                                            key={`${item.label}-${idx}`}
+                                            className={`inline-flex items-center rounded-full border shadow-2xs transition-colors ${
+                                                isAuroraPrompt
+                                                    ? 'bg-teal-50/80 border-teal-200 text-teal-800 hover:bg-teal-100/80'
+                                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-indigo-50/60 hover:border-indigo-200'
+                                            }`}
+                                        >
+                                            <button
+                                                type="button"
+                                                onClick={() => handlePopulatePromptToInput(item)}
+                                                className="text-xs px-3 py-1.5 font-medium rounded-l-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                title={`クリックして入力欄にセット: ${item.prompt}`}
+                                            >
+                                                {item.label}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => executePromptDirectly(item)}
+                                                className="pr-2.5 pl-1 py-1.5 text-[11px] opacity-60 hover:opacity-100 rounded-r-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                title="そのまま即座に実行"
+                                                aria-label={`${item.label} を即座に実行`}
+                                            >
+                                                ▶
+                                            </button>
+                                        </div>
+                                    );
+                                })}
                             </div>
+                            <p className="mt-3 text-[11px] text-gray-400">
+                                チップをクリックすると即座に実行します（✏️ で入力欄にセットして編集可能）
+                            </p>
                         </div>
                     )}
 
@@ -929,6 +1462,11 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                                 onReuse={handleReusePrompt}
                                 onSaveToKnowledge={handleSaveToKnowledge}
                                 hasKnowledgeStoreCapability={hasKnowledgeStoreCapability}
+                                capabilities={capabilities}
+                                isRepairing={Boolean(msg.taskId && repairingTaskId === msg.taskId)}
+                                onRequestRepair={handleResumeFromCheckpoint}
+                                onResumeFromCheckpoint={handleResumeFromCheckpoint}
+                                isLoading={isLoading}
                                 onOpen={onOpen}
                             />
                         ))}
@@ -963,7 +1501,7 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                                     <button
                                         type="button"
                                         onClick={() => setActiveBriefingReport(null)}
-                                        className="text-[11px] text-indigo-600 hover:text-indigo-900 px-2 py-0.5 rounded bg-white border border-indigo-200 flex-shrink-0"
+                                        className="text-[11px] text-indigo-600 hover:text-indigo-900 px-2 py-0.5 rounded bg-white border border-indigo-200 flex-shrink-0 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                                     >
                                         解除 ✕
                                     </button>
@@ -975,7 +1513,7 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                                             setInput('この全社まとめレポートに対し、単一ビジネスドメインの実績データをMCPで深掘り照会し、課題領域の特定および第2四半期(Q2)でアクセルを踏むべき成長ドメインの投資判断レポートを作成してください。');
                                             inputRef.current?.focus();
                                         }}
-                                        className="text-[11px] px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100/70 text-indigo-700 border border-indigo-200 font-medium transition-colors"
+                                        className="text-[11px] px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100/70 text-indigo-700 border border-indigo-200 font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400"
                                     >
                                         🔍 単一ビジネスドメイン課題 & Q2投資判断をMCPデータで深掘り
                                     </button>
@@ -983,95 +1521,169 @@ const McpChat = ({ onOpen, capabilities = [], initialBriefingReport = null }) =>
                             </div>
                         )}
 
-                        {/* Dynamic Pipeline Domain Selector */}
-                        {metaData && metaData.servers && metaData.servers.length > 0 && (
-                            <div className="flex items-center gap-1.5 overflow-x-auto mb-2.5 pb-1 scrollbar-thin text-xs">
-                                <span className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold flex items-center mr-1 flex-shrink-0">
-                                    ⚡ Pipeline:
-                                </span>
-                                <button
-                                    type="button"
-                                    onClick={() => setSelectedDomain('auto')}
-                                    className={`flex-shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all flex items-center gap-1.5 border ${
-                                        selectedDomain === 'auto'
-                                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs font-semibold'
-                                            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                        {/* Unified 1-Row Pipeline + Quick Prompts Bar */}
+                        <div className="relative flex items-center gap-2 mb-2.5 min-w-0">
+                            {/* Left: Compact Pipeline Selector Dropdown */}
+                            <div className="flex items-center gap-1.5 flex-shrink-0">
+                                <select
+                                    value={selectedDomain}
+                                    onChange={(e) => setSelectedDomain(e.target.value)}
+                                    disabled={isLoadingMeta && pipelineOptions.length === 0}
+                                    aria-label="MCPパイプライン選択"
+                                    title="実行対象のMCPパイプラインドメインを選択"
+                                    className={`text-xs font-medium rounded-lg border px-2.5 py-1.5 bg-white shadow-2xs transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 max-w-[200px] ${
+                                        selectedDomain !== 'auto'
+                                            ? 'border-indigo-300 bg-indigo-50/70 text-indigo-800'
+                                            : 'border-gray-200 text-gray-700 hover:border-gray-300'
                                     }`}
                                 >
-                                    <span>⚡ 自動判定 (Auto)</span>
-                                </button>
-                                {metaData.servers.map((s) => {
-                                    const isAurora = isAuroraRdsServer(s);
-                                    const isRo = isServerReadOnly(s);
+                                    <option value="auto">⚡ 自動判定 (Auto)</option>
+                                    {pipelineOptions.map((opt) => (
+                                        <option key={opt.domain} value={opt.domain}>
+                                            {opt.icon} {opt.label} ({opt.toolCount})
+                                        </option>
+                                    ))}
+                                    {selectedDomain !== 'auto' && !pipelineOptions.some(opt => opt.domain === selectedDomain) && (
+                                        <option value={selectedDomain}>
+                                            {DOMAIN_BADGE_LABELS[selectedDomain] || `🔌 ${selectedDomain}`}
+                                        </option>
+                                    )}
+                                </select>
+                            </div>
+
+                            {/* Middle: Top 4 Domain-Matched One-Click Chips */}
+                            <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto scrollbar-thin py-0.5">
+                                {filteredPrompts.slice(0, 4).map((item, idx) => {
+                                    const isAuroraPrompt = item.domain === 'aurora_rds' || item.category === 'aurora-rds';
                                     return (
-                                        <button
-                                            key={s.id}
-                                            type="button"
-                                            onClick={() => setSelectedDomain(s.domain === selectedDomain ? 'auto' : s.domain)}
-                                            className={`flex-shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all flex items-center gap-1.5 border ${
-                                                selectedDomain === s.domain
-                                                    ? (isAurora
-                                                        ? 'bg-teal-50 text-teal-800 border-teal-400 ring-1 ring-teal-300 shadow-xs font-semibold'
-                                                        : 'bg-indigo-50 text-indigo-700 border-indigo-300 ring-1 ring-indigo-300 shadow-xs font-semibold')
-                                                    : (isAurora
-                                                        ? 'bg-teal-50/40 text-teal-800 border-teal-200 hover:bg-teal-50'
-                                                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50')
+                                        <div
+                                            key={`${item.label}-${idx}`}
+                                            className={`flex-shrink-0 inline-flex items-center rounded-full border transition-colors ${
+                                                isAuroraPrompt
+                                                    ? 'bg-teal-50/70 border-teal-200 text-teal-800 hover:bg-teal-100/80 hover:border-teal-300'
+                                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-indigo-50/60 hover:border-indigo-200'
                                             }`}
-                                            title={`サーバー: ${s.name}${isAurora ? `\n🛡️ Aurora/RDS IAM 保護 (${isRo ? 'Read-Only' : 'Read/Write'})` : ''}\nツール: ${(s.tools || []).map(t => t.name || t).join(', ')}`}
                                         >
-                                            <span>{s.icon || (isAurora ? '🛡️' : '🔌')}</span>
-                                            <span>{s.category || s.name}</span>
-                                            {isAurora && (
-                                                <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-teal-100 text-teal-800 border border-teal-300 font-semibold">
-                                                    IAM{isRo ? '・RO' : ''}
-                                                </span>
-                                            )}
-                                            <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
-                                                selectedDomain === s.domain
-                                                    ? (isAurora ? 'bg-teal-200 text-teal-900' : 'bg-indigo-200 text-indigo-800')
-                                                    : 'bg-gray-100 text-gray-500'
-                                            }`}>
-                                                {s.toolCount}
-                                            </span>
-                                        </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handlePopulatePromptToInput(item)}
+                                                className="text-[11px] font-medium px-2.5 py-1 rounded-l-full max-w-[210px] truncate focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                title={`クリックして入力欄にセット: ${item.prompt}`}
+                                            >
+                                                {item.label}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => executePromptDirectly(item)}
+                                                className="pr-2 pl-0.5 py-1 text-[10px] opacity-55 hover:opacity-100 rounded-r-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                title={isLoading ? `実行中のため入力欄にセット: ${item.label}` : 'そのまま即座に実行'}
+                                                aria-label={`${item.label} を即座に実行`}
+                                            >
+                                                ▶
+                                            </button>
+                                        </div>
                                     );
                                 })}
                             </div>
-                        )}
 
-                        <div className="flex gap-2 overflow-x-auto mb-3 pb-1 scrollbar-thin">
-                            <span className="text-[10px] text-gray-400 uppercase tracking-wider font-semibold flex items-center mr-1 flex-shrink-0">Quick Prompts</span>
-                            {mergedQuickPrompts.map((item, idx) => (
-                                <button 
-                                    key={idx}
-                                    onClick={() => handleSelectQuickPrompt(item)} 
-                                    className={`flex-shrink-0 text-[11px] px-2.5 py-1 rounded-full transition-colors border ${
-                                        item.category === 'aurora-rds'
-                                            ? 'bg-teal-50/70 border-teal-200 text-teal-800 hover:bg-teal-100/80 hover:border-teal-300 font-medium'
-                                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50 hover:border-gray-300'
+                            {/* Right: All Filtered Prompts Popover Trigger */}
+                            <div className="relative flex-shrink-0" ref={promptPopoverRef}>
+                                <button
+                                    type="button"
+                                    onClick={() => setIsPromptPopoverOpen((prev) => !prev)}
+                                    aria-expanded={isPromptPopoverOpen}
+                                    aria-haspopup="menu"
+                                    className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition-colors flex items-center gap-1 whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                        isPromptPopoverOpen
+                                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
                                     }`}
+                                    title="選択中のパイプラインに対応する全定型プロンプトを表示"
                                 >
-                                    {item.label}
+                                    <span>📋 定型プロンプト ({filteredPrompts.length})</span>
                                 </button>
-                            ))}
+
+                                {isPromptPopoverOpen && (
+                                    <div
+                                        role="menu"
+                                        aria-label="定型プロンプト一覧"
+                                        className="absolute bottom-full right-0 mb-2 w-80 sm:w-96 max-h-80 overflow-y-auto bg-white border border-gray-200 rounded-xl shadow-xl z-30 p-2 space-y-1 animate-fadeIn"
+                                    >
+                                        <div className="px-2 py-1 text-[10px] font-semibold text-gray-400 uppercase tracking-wider flex items-center justify-between border-b border-gray-100 mb-1">
+                                            <span>
+                                                {selectedDomain === 'auto'
+                                                    ? '全ドメイン 定型プロンプト'
+                                                    : `${DOMAIN_BADGE_LABELS[selectedDomain] || selectedDomain} 定型プロンプト`}
+                                            </span>
+                                            <span>{filteredPrompts.length}件</span>
+                                        </div>
+                                        {filteredPrompts.length === 0 ? (
+                                            <div className="px-3 py-4 text-xs text-gray-400 text-center">
+                                                該当する定型プロンプトがありません
+                                            </div>
+                                        ) : (
+                                            filteredPrompts.map((item, idx) => (
+                                                <div
+                                                    key={`pop-${item.label}-${idx}`}
+                                                    className="flex items-center justify-between gap-1.5 p-1 rounded-lg hover:bg-indigo-50/70 transition-colors"
+                                                >
+                                                    <button
+                                                        type="button"
+                                                        role="menuitem"
+                                                        onClick={() => handlePopulatePromptToInput(item)}
+                                                        className="flex-1 min-w-0 text-left px-2 py-1 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                        title={`クリックして入力欄にセット: ${item.prompt}`}
+                                                    >
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 flex-shrink-0">
+                                                                {DOMAIN_BADGE_LABELS[item.domain] || item.domain}
+                                                            </span>
+                                                            <span className="text-xs font-medium text-gray-800 truncate">
+                                                                {item.label}
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-[11px] text-gray-400 truncate mt-0.5">
+                                                            {item.prompt}
+                                                        </p>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => executePromptDirectly(item)}
+                                                        className="flex-shrink-0 p-1.5 text-xs text-gray-500 hover:text-indigo-600 hover:bg-white rounded-md border border-transparent hover:border-gray-200 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                        title="そのまま即座に実行"
+                                                        aria-label={`${item.label} を即座に実行`}
+                                                    >
+                                                        ▶
+                                                    </button>
+                                                </div>
+                                            ))
+                                        )}
+                                    </div>
+                                )}
+                            </div>
                         </div>
+
                         <div className="relative flex items-end gap-2 bg-gray-50 border border-gray-200 rounded-2xl p-2 focus-within:bg-white focus-within:ring-2 focus-within:ring-indigo-100 focus-within:border-indigo-300 transition-all shadow-sm">
                             <textarea
                                 ref={inputRef}
                                 value={input}
                                 onChange={(e) => setInput(e.target.value)}
                                 onKeyDown={handleKeyDown}
-                                placeholder="Ask the MCP agent to run a tool..."
+                                placeholder="MCPエージェントに質問や分析指示を入力..."
+                                aria-label="MCPエージェントへの指示入力欄"
                                 className="w-full bg-transparent border-none focus:outline-none text-gray-800 placeholder-gray-400 text-sm py-2 px-3 resize-none max-h-32 min-h-[44px]"
                                 rows={1}
                                 style={{ height: "auto" }}
                             />
                             <button
+                                type="button"
                                 onClick={handleSend}
                                 disabled={!input.trim() || isLoading}
-                                className="flex-shrink-0 w-10 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors shadow-sm mb-0.5 mr-0.5"
+                                aria-label="送信"
+                                title="送信 (Enter)"
+                                className="flex-shrink-0 w-10 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors shadow-sm mb-0.5 mr-0.5 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                             >
-                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4" aria-hidden="true">
                                     <path d="M3.478 2.405a.75.75 0 00-.926.94l2.432 7.905H13.5a.75.75 0 010 1.5H4.984l-2.432 7.905a.75.75 0 00.926.94 60.519 60.519 0 0018.445-8.986.75.75 0 000-1.218A60.517 60.517 0 003.478 2.405z" />
                                 </svg>
                             </button>

@@ -124,6 +124,7 @@ async function runClaudeMcpWorkflow({
     systemInstruction = '',
     maxTurns = 15,
     onProgress,
+    onCheckpointArtifacts,
     checkCancelled,
     req
 }) {
@@ -200,6 +201,7 @@ async function runClaudeMcpWorkflow({
         }
 
         const toolResultsContent = [];
+        let addedAnyArtifact = false;
         for (const call of toolUseBlocks) {
             const funcName = call.name;
             const funcArgs = call.input || {};
@@ -208,6 +210,7 @@ async function runClaudeMcpWorkflow({
             try {
                 const result = await callMcpTool(funcName, funcArgs, user?.allowed_widgets || [], user, req, message);
                 artifacts.push({ tool: funcName, args: funcArgs, result });
+                addedAnyArtifact = true;
                 const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
                 toolResultsContent.push({
                     type: 'tool_result',
@@ -221,6 +224,14 @@ async function runClaudeMcpWorkflow({
                     is_error: true,
                     content: JSON.stringify({ error: err.message })
                 });
+            }
+        }
+
+        if (addedAnyArtifact && typeof onCheckpointArtifacts === 'function') {
+            try {
+                await onCheckpointArtifacts([...artifacts]);
+            } catch (cpErr) {
+                console.warn('[Claude Runner] Failed to persist checkpoint artifacts:', cpErr.message);
             }
         }
 
@@ -268,7 +279,9 @@ async function runClaudeMcpWorkflow({
     }
 
     return {
+        reply: finalResponseText,
         response: finalResponseText,
+        interactionId,
         interaction_id: interactionId,
         artifacts,
         usageMetadata: {
@@ -279,7 +292,101 @@ async function runClaudeMcpWorkflow({
     };
 }
 
+async function resumeClaudeMcpSynthesis({
+    apiKey,
+    model,
+    message,
+    artifacts = [],
+    renderError = null,
+    brokenHtml = null,
+    systemInstruction = '',
+    onProgress,
+    checkCancelled
+}) {
+    if (checkCancelled && await checkCancelled()) {
+        throw new Error('タスクがユーザーによりキャンセルされました');
+    }
+
+    const targetModel = cleanModelId(model, 'claude-sonnet-4-6');
+    const safeArtifacts = Array.isArray(artifacts) ? artifacts : [];
+
+    if (onProgress) {
+        onProgress(
+            renderError
+                ? `Claude (${targetModel}) が描画エラーを解析し、取得済みデータからHTMLダッシュボードを修復中...`
+                : `Claude (${targetModel}) がチェックポイントデータ（${safeArtifacts.length}件）からダッシュボードを合成中...`,
+            1
+        );
+    }
+
+    const artifactsContext = safeArtifacts.map((a, idx) => {
+        const queryInfo = a?.args?.query || a?.args?.sql || a?.args?.statement || a?.args?.table_name || a?.args?.tableName || a?.args?.table || JSON.stringify(a?.args || {});
+        const resultStr = typeof a?.result === 'string' ? a.result : JSON.stringify(a?.result ?? {});
+        return `### クエリ ${idx + 1} (${a?.tool || 'mcp_tool'})\n実行パラメータ: ${queryInfo}\n取得データ:\n${resultStr.substring(0, 15000)}`;
+    }).join('\n\n');
+
+    let userContent;
+    if (renderError || brokenHtml) {
+        const brokenSnippet = typeof brokenHtml === 'string' && brokenHtml.trim()
+            ? `\n\n【前回生成された問題のあるHTMLコード（参考・修正対象）】\n\`\`\`html\n${brokenHtml.substring(0, 24000)}\n\`\`\``
+            : '';
+        userContent = `ユーザーからの元の要求:\n「${message || '取得データの可視化ダッシュボードを作成してください'}」\n\nMCPツールにより既に取得済みの実データ（再クエリ不要）:\n\n${artifactsContext}\n\n【重要：Sandbox実行時エラー・描画異常の修復指示】\n前回のHTMLダッシュボードをブラウザSandbox内で描画した際、以下のエラーまたは描画異常が検知されました:\n- エラー内容: ${renderError || '描画結果が空、またはスクリプト実行エラー'}\n${brokenSnippet}\n\n【修復要件】\n1. 上記エラーの原因（JavaScript構文エラー、未定義関数・変数の参照、Chart.js初期化失敗、DOM要素IDの不一致、閉じタグ欠落など）を完全に解消してください。\n2. すべての初期化処理を \`try { ... } catch (err) { console.error(err); }\` で安全に保護し、DOM読み込み完了後に確実にグラフおよびテーブルが描画されるようにしてください。\n3. 取得済みの実データを正確に反映した、完全で自己完結したインタラクティブHTMLダッシュボード（必ず \`\`\`html ... \`\`\` コードブロック内に記述し、末尾の \`</script></body></html>\` まで省略せず完全に出力）と日本語の分析解説を出力してください。`;
+    } else {
+        userContent = `ユーザーからの要求:\n「${message || '取得データの可視化ダッシュボードを作成してください'}」\n\nMCPツールにより既に取得された以下のチェックポイント実データを参照してください（MCPツールの再呼び出しは不要です）:\n\n${artifactsContext}\n\n上記の取得実データを詳細に分析し、インタラクティブなHTMLダッシュボード（\`\`\`html ... \`\`\`コードブロック内、末尾の \`</script></body></html>\` まで完全に出力）と詳細な解説を必ず日本語で出力してください。`;
+    }
+
+    const synthSystem = `${systemInstruction}\n\nNOTE FOR CHECKPOINT SYNTHESIS PHASE: All required MCP tool executions have ALREADY been completed and their exact results are provided in the prompt. Do NOT attempt to call any tools. Output the complete, error-free interactive HTML dashboard (\`\`\`html ... \`\`\`) and Japanese explanation directly.`;
+
+    // Tools parameter is intentionally omitted so 0 MCP tool calls can ever be made during resume
+    const synthRes = await callAnthropicMessages(apiKey, {
+        model: targetModel,
+        max_tokens: 16384,
+        temperature: 0.2,
+        system: synthSystem,
+        messages: [{
+            role: 'user',
+            content: userContent
+        }]
+    });
+
+    if (checkCancelled && await checkCancelled()) {
+        throw new Error('タスクがユーザーによりキャンセルされました');
+    }
+
+    const finalResponseText = extractTextFromClaudeContent(synthRes.content || []);
+    const usage = normalizeClaudeUsage(synthRes.usage) || {
+        promptTokenCount: 0,
+        candidatesTokenCount: 0,
+        totalTokenCount: 0
+    };
+
+    const interactionId = `claude_mcp_resume_${crypto.randomUUID()}`;
+    claudeConversations.set(interactionId, [
+        { role: 'user', content: userContent },
+        { role: 'assistant', content: Array.isArray(synthRes.content) ? synthRes.content : [{ type: 'text', text: finalResponseText }] }
+    ]);
+    if (claudeConversations.size > 100) {
+        const firstKey = claudeConversations.keys().next().value;
+        claudeConversations.delete(firstKey);
+    }
+
+    return {
+        reply: finalResponseText,
+        response: finalResponseText,
+        interactionId,
+        interaction_id: interactionId,
+        artifacts: safeArtifacts,
+        model: targetModel,
+        usageMetadata: {
+            promptTokenCount: usage.promptTokenCount,
+            candidatesTokenCount: usage.candidatesTokenCount,
+            totalTokenCount: usage.totalTokenCount
+        }
+    };
+}
+
 module.exports = {
     isClaudeModel,
-    runClaudeMcpWorkflow
+    runClaudeMcpWorkflow,
+    resumeClaudeMcpSynthesis
 };
