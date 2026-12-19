@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const coreClient = require('./coreClient.cjs');
 
 // Claude conversation cache for multi-turn continuity
 const claudeConversations = new Map();
@@ -17,9 +18,10 @@ function isTemperatureDeprecatedModel(modelId) {
     return id.includes('claude-opus-4-7') || id.includes('claude-opus-4.7');
 }
 
-async function callAnthropicMessages(apiKey, payload) {
-    const headers = {
-        'x-api-key': apiKey,
+async function callAnthropicMessages(apiKeyOrProxy, payload) {
+    const isProxy = Boolean(apiKeyOrProxy && typeof apiKeyOrProxy === 'object' && apiKeyOrProxy.agentToken);
+    const headers = isProxy ? null : {
+        'x-api-key': apiKeyOrProxy,
         'anthropic-version': '2023-06-01',
         'content-type': 'application/json'
     };
@@ -33,6 +35,18 @@ async function callAnthropicMessages(apiKey, payload) {
         const MAX_ATTEMPTS = 4;
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
+                if (isProxy) {
+                    const proxyRes = await coreClient.callClaudeMessagesRawViaCore(
+                        apiKeyOrProxy.agentToken,
+                        bodyObj,
+                        apiKeyOrProxy.hostUrl || ''
+                    );
+                    return {
+                        ok: proxyRes.ok,
+                        status: proxyRes.status,
+                        json: async () => proxyRes.data
+                    };
+                }
                 return await fetch('https://api.anthropic.com/v1/messages', {
                     method: 'POST',
                     headers,

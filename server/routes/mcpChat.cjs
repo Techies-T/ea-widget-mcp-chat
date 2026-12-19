@@ -6,10 +6,26 @@ const { db } = require('../db.cjs');
 const coreClient = require('../coreClient.cjs');
 const claudeRunner = require('../claudeRunner.cjs');
 
-// Initialize Gemini client
-function getGeminiClient(apiKey) {
+// Initialize Gemini client (supports C-2 zero-key EA-Core server-side proxy)
+function getGeminiClient(apiKeyOrProxy) {
+    if (apiKeyOrProxy && typeof apiKeyOrProxy === 'object' && apiKeyOrProxy.agentToken) {
+        const { agentToken, hostUrl = '' } = apiKeyOrProxy;
+        return {
+            interactions: {
+                create: (params, options = {}) =>
+                    coreClient.callGeminiInteractionsViaCore(agentToken, params, {
+                        timeoutMs: options?.timeout || 120000,
+                        hostUrl
+                    })
+            },
+            models: {
+                generateContentStream: async (reqParams) =>
+                    coreClient.streamGeminiGenerateContentViaCore(agentToken, reqParams, hostUrl)
+            }
+        };
+    }
     return new GoogleGenAI({ 
-        apiKey: apiKey || process.env.GEMINI_API_KEY,
+        apiKey: apiKeyOrProxy || process.env.GEMINI_API_KEY,
         httpOptions: { timeout: 600000 } // 600 seconds (10 min) so long streaming passes are not aborted at 180s; per-call timeouts handled by callInteractionsCreateWithTimeout and resetIdleTimer
     });
 }
@@ -644,8 +660,9 @@ async function executeMcpWorkflow({ taskId = null, user, message, previous_inter
     const hostUrl = req?.eaHostUrl || '';
 
     const cfg = await coreClient.fetchMcpConfig(agentToken, hostUrl);
-    const apiKey = cfg.geminiApiKey || process.env.GEMINI_API_KEY;
-    const claudeApiKey = cfg.claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY;
+    const proxyCred = agentToken ? { agentToken, hostUrl } : null;
+    const apiKey = cfg.geminiApiKey || process.env.GEMINI_API_KEY || (cfg.hasGeminiApiKey ? proxyCred : null);
+    const claudeApiKey = cfg.claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY || (cfg.hasClaudeApiKey ? proxyCred : null);
     const aiProvider = cfg.aiProvider || (claudeApiKey && !apiKey ? 'claude' : 'gemini');
 
     if (!apiKey && !claudeApiKey) {
@@ -1245,8 +1262,9 @@ async function executeMcpSynthesisFromCheckpoint({
         }
     }
 
-    const apiKey = cfg.geminiApiKey || process.env.GEMINI_API_KEY;
-    const claudeApiKey = cfg.claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY;
+    const proxyCred = agentToken ? { agentToken, hostUrl } : null;
+    const apiKey = cfg.geminiApiKey || process.env.GEMINI_API_KEY || (cfg.hasGeminiApiKey ? proxyCred : null);
+    const claudeApiKey = cfg.claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY || (cfg.hasClaudeApiKey ? proxyCred : null);
     const aiProvider = cfg.aiProvider || (claudeApiKey && !apiKey ? 'claude' : 'gemini');
 
     if (!apiKey && !claudeApiKey) {
