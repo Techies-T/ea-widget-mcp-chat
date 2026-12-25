@@ -17,6 +17,7 @@ const { initDb } = require('./db.cjs');
 const { requireZtaAgentAuth } = require('./ztaVerifier.cjs');
 const coreClient = require('./coreClient.cjs');
 const mcpChatRouter = require('./routes/mcpChat.cjs');
+const { version: PLUGIN_VERSION } = require('../package.json');
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '8092', 10);
@@ -29,7 +30,7 @@ app.get('/api/health', (req, res) => {
     res.json({
         status: 'ok',
         plugin: 'mcp-chat',
-        version: '1.2.0',
+        version: PLUGIN_VERSION,
         timestamp: new Date().toISOString()
     });
 });

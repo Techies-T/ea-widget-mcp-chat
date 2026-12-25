@@ -6,6 +6,7 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import SaveToKnowledgeModal from '../components/SaveToKnowledgeModal';
 import HtmlPreviewCodeBlock from '../components/HtmlPreviewCodeBlock';
+import { version as APP_VERSION } from '../../package.json';
 import {
     buildMergedQuickPrompts,
     filterPromptsForDomain,
@@ -603,6 +604,7 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
     const [isLoadingMeta, setIsLoadingMeta] = useState(false);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [isPromptPopoverOpen, setIsPromptPopoverOpen] = useState(false);
+    const [popoverCategory, setPopoverCategory] = useState('all');
     const promptPopoverRef = useRef(null);
 
     // user?.id が後から届いた場合（未操作時のみ）ユーザー固有ストレージから再復元
@@ -730,6 +732,33 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
     const filteredPrompts = useMemo(() => (
         filterPromptsForDomain(mergedQuickPrompts, selectedDomain)
     ), [mergedQuickPrompts, selectedDomain]);
+
+    // ポップオーバー内のカテゴリー一覧（実在するドメインのみ・件数付き）
+    const popoverCategories = useMemo(() => {
+        const counts = new Map();
+        for (const item of filteredPrompts) {
+            const domain = item.domain || 'general';
+            counts.set(domain, (counts.get(domain) || 0) + 1);
+        }
+        return Array.from(counts.entries()).map(([domain, count]) => ({
+            domain,
+            label: DOMAIN_BADGE_LABELS[domain] || domain,
+            count
+        }));
+    }, [filteredPrompts]);
+
+    // 有効なポップオーバーカテゴリー（絞り込み結果から消えたカテゴリー選択時は 'all' にフォールバック）
+    const activePopoverCategory = (
+        popoverCategory !== 'all' && popoverCategories.some((c) => c.domain === popoverCategory)
+            ? popoverCategory
+            : 'all'
+    );
+
+    const displayedPopoverPrompts = useMemo(() => (
+        activePopoverCategory === 'all'
+            ? filteredPrompts
+            : filteredPrompts.filter((item) => (item.domain || 'general') === activePopoverCategory)
+    ), [filteredPrompts, activePopoverCategory]);
 
     // Save to Knowledge Modal State
     const [saveKnowledgeModalOpen, setSaveKnowledgeModalOpen] = useState(false);
@@ -920,6 +949,7 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
             setInput('');
             setSelectedDomain('auto');
             setIsPromptPopoverOpen(false);
+            setPopoverCategory('all');
             clearPersistedChatState(storageKey);
 
             await Promise.all([fetchMcpMetadata(), fetchQuickPrompts()]);
@@ -1183,7 +1213,7 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
         sendPromptText(input, { clearInput: true });
     }, [input, sendPromptText]);
 
-    // 入力欄へのセットのみ（編集用 ✏️ ボタン用 & 実行中セーフティ用）
+    // 入力欄へのセット（プロンプト本体クリック & 実行中セーフティ用）
     const handlePopulatePromptToInput = useCallback((item) => {
         if (!item?.prompt) return;
         setInput(item.prompt);
@@ -1302,7 +1332,7 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
                             </svg>
                         </div>
                         <h1 className="font-semibold text-gray-800 whitespace-nowrap">MCP Client</h1>
-                        <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full border border-indigo-100">v1.2.0</span>
+                        <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-full border border-indigo-100 font-mono">v{APP_VERSION}</span>
                         {metaData && (
                             <div className="flex items-center gap-1.5 ml-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-medium shadow-2xs whitespace-nowrap" title="ZTA-MCP-GATEWAY より取得した最新メタ情報">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -1411,42 +1441,17 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
                                 </div>
                             )}
 
-                            {/* One-click Quick Prompt Chips */}
-                            <div className="flex flex-wrap gap-2 justify-center">
-                                {filteredPrompts.map((item, idx) => {
-                                    const isAuroraPrompt = item.domain === 'aurora_rds' || item.category === 'aurora-rds';
-                                    return (
-                                        <div
-                                            key={`${item.label}-${idx}`}
-                                            className={`inline-flex items-center rounded-full border shadow-2xs transition-colors ${
-                                                isAuroraPrompt
-                                                    ? 'bg-teal-50/80 border-teal-200 text-teal-800 hover:bg-teal-100/80'
-                                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-indigo-50/60 hover:border-indigo-200'
-                                            }`}
-                                        >
-                                            <button
-                                                type="button"
-                                                onClick={() => handlePopulatePromptToInput(item)}
-                                                className="text-xs px-3 py-1.5 font-medium rounded-l-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                title={`クリックして入力欄にセット: ${item.prompt}`}
-                                            >
-                                                {item.label}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => executePromptDirectly(item)}
-                                                className="pr-2.5 pl-1 py-1.5 text-[11px] opacity-60 hover:opacity-100 rounded-r-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                title="そのまま即座に実行"
-                                                aria-label={`${item.label} を即座に実行`}
-                                            >
-                                                ▶
-                                            </button>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                            <p className="mt-3 text-[11px] text-gray-400">
-                                チップをクリックすると即座に実行します（✏️ で入力欄にセットして編集可能）
+                            {/* Simple Guide pointing to Category Quick Prompt Popover */}
+                            <p className="mt-1 text-xs text-gray-500">
+                                右下の{' '}
+                                <button
+                                    type="button"
+                                    onClick={() => setIsPromptPopoverOpen(true)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md bg-gray-100 hover:bg-indigo-50 text-gray-700 hover:text-indigo-700 border border-gray-200 hover:border-indigo-200 font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                >
+                                    📋 定型プロンプト ({filteredPrompts.length})
+                                </button>
+                                {' '}からカテゴリー別に選べます（クリックで入力欄へコピー、▶ で即実行）
                             </p>
                         </div>
                     )}
@@ -1521,17 +1526,20 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
                             </div>
                         )}
 
-                        {/* Unified 1-Row Pipeline + Quick Prompts Bar */}
-                        <div className="relative flex items-center gap-2 mb-2.5 min-w-0">
+                        {/* Simplified 1-Row Pipeline + Category Quick Prompts Popover Bar */}
+                        <div className="relative flex items-center justify-between gap-2 mb-2.5 min-w-0">
                             {/* Left: Compact Pipeline Selector Dropdown */}
-                            <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
                                 <select
                                     value={selectedDomain}
-                                    onChange={(e) => setSelectedDomain(e.target.value)}
+                                    onChange={(e) => {
+                                        setSelectedDomain(e.target.value);
+                                        setPopoverCategory('all');
+                                    }}
                                     disabled={isLoadingMeta && pipelineOptions.length === 0}
                                     aria-label="MCPパイプライン選択"
                                     title="実行対象のMCPパイプラインドメインを選択"
-                                    className={`text-xs font-medium rounded-lg border px-2.5 py-1.5 bg-white shadow-2xs transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 max-w-[200px] ${
+                                    className={`text-xs font-medium rounded-lg border px-2.5 py-1.5 bg-white shadow-2xs transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 max-w-[260px] ${
                                         selectedDomain !== 'auto'
                                             ? 'border-indigo-300 bg-indigo-50/70 text-indigo-800'
                                             : 'border-gray-200 text-gray-700 hover:border-gray-300'
@@ -1551,54 +1559,19 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
                                 </select>
                             </div>
 
-                            {/* Middle: Top 4 Domain-Matched One-Click Chips */}
-                            <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto scrollbar-thin py-0.5">
-                                {filteredPrompts.slice(0, 4).map((item, idx) => {
-                                    const isAuroraPrompt = item.domain === 'aurora_rds' || item.category === 'aurora-rds';
-                                    return (
-                                        <div
-                                            key={`${item.label}-${idx}`}
-                                            className={`flex-shrink-0 inline-flex items-center rounded-full border transition-colors ${
-                                                isAuroraPrompt
-                                                    ? 'bg-teal-50/70 border-teal-200 text-teal-800 hover:bg-teal-100/80 hover:border-teal-300'
-                                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-indigo-50/60 hover:border-indigo-200'
-                                            }`}
-                                        >
-                                            <button
-                                                type="button"
-                                                onClick={() => handlePopulatePromptToInput(item)}
-                                                className="text-[11px] font-medium px-2.5 py-1 rounded-l-full max-w-[210px] truncate focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                title={`クリックして入力欄にセット: ${item.prompt}`}
-                                            >
-                                                {item.label}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => executePromptDirectly(item)}
-                                                className="pr-2 pl-0.5 py-1 text-[10px] opacity-55 hover:opacity-100 rounded-r-full focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                title={isLoading ? `実行中のため入力欄にセット: ${item.label}` : 'そのまま即座に実行'}
-                                                aria-label={`${item.label} を即座に実行`}
-                                            >
-                                                ▶
-                                            </button>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-
-                            {/* Right: All Filtered Prompts Popover Trigger */}
+                            {/* Right: Category-Based Quick Prompts Popover Trigger */}
                             <div className="relative flex-shrink-0" ref={promptPopoverRef}>
                                 <button
                                     type="button"
                                     onClick={() => setIsPromptPopoverOpen((prev) => !prev)}
                                     aria-expanded={isPromptPopoverOpen}
                                     aria-haspopup="menu"
-                                    className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition-colors flex items-center gap-1 whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                    className={`text-xs font-semibold px-3 py-1.5 rounded-lg border transition-colors flex items-center gap-1.5 whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
                                         isPromptPopoverOpen
                                             ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                                            : 'bg-gray-50 hover:bg-indigo-50 text-gray-700 hover:text-indigo-700 border-gray-200 hover:border-indigo-200'
                                     }`}
-                                    title="選択中のパイプラインに対応する全定型プロンプトを表示"
+                                    title="カテゴリー別に定型プロンプトを選択（クリックで入力欄へコピー、▶ で即実行）"
                                 >
                                     <span>📋 定型プロンプト ({filteredPrompts.length})</span>
                                 </button>
@@ -1607,57 +1580,97 @@ const McpChat = ({ user = null, onOpen, capabilities = [], initialBriefingReport
                                     <div
                                         role="menu"
                                         aria-label="定型プロンプト一覧"
-                                        className="absolute bottom-full right-0 mb-2 w-80 sm:w-96 max-h-80 overflow-y-auto bg-white border border-gray-200 rounded-xl shadow-xl z-30 p-2 space-y-1 animate-fadeIn"
+                                        className="absolute bottom-full right-0 mb-2 w-80 sm:w-[440px] max-h-[26rem] flex flex-col bg-white border border-gray-200 rounded-xl shadow-xl z-30 overflow-hidden animate-fadeIn"
                                     >
-                                        <div className="px-2 py-1 text-[10px] font-semibold text-gray-400 uppercase tracking-wider flex items-center justify-between border-b border-gray-100 mb-1">
-                                            <span>
-                                                {selectedDomain === 'auto'
-                                                    ? '全ドメイン 定型プロンプト'
-                                                    : `${DOMAIN_BADGE_LABELS[selectedDomain] || selectedDomain} 定型プロンプト`}
-                                            </span>
-                                            <span>{filteredPrompts.length}件</span>
-                                        </div>
-                                        {filteredPrompts.length === 0 ? (
-                                            <div className="px-3 py-4 text-xs text-gray-400 text-center">
-                                                該当する定型プロンプトがありません
+                                        <div className="flex-none px-3 py-2 border-b border-gray-100 bg-gray-50/70">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="text-[11px] font-semibold text-gray-700">
+                                                    {selectedDomain === 'auto'
+                                                        ? '定型プロンプト（カテゴリー選択）'
+                                                        : `${DOMAIN_BADGE_LABELS[selectedDomain] || selectedDomain} 定型プロンプト`}
+                                                </span>
+                                                <span className="text-[11px] font-mono text-gray-500">{displayedPopoverPrompts.length}件</span>
                                             </div>
-                                        ) : (
-                                            filteredPrompts.map((item, idx) => (
-                                                <div
-                                                    key={`pop-${item.label}-${idx}`}
-                                                    className="flex items-center justify-between gap-1.5 p-1 rounded-lg hover:bg-indigo-50/70 transition-colors"
-                                                >
+                                            <p className="text-[10px] text-gray-500 mt-0.5">
+                                                本体クリック：入力欄へコピー ／ 右の ▶：そのまま即実行
+                                            </p>
+                                            {popoverCategories.length > 1 && (
+                                                <div className="flex flex-wrap gap-1 mt-2" role="tablist" aria-label="プロンプトカテゴリー絞り込み">
                                                     <button
                                                         type="button"
-                                                        role="menuitem"
-                                                        onClick={() => handlePopulatePromptToInput(item)}
-                                                        className="flex-1 min-w-0 text-left px-2 py-1 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                        title={`クリックして入力欄にセット: ${item.prompt}`}
+                                                        role="tab"
+                                                        aria-selected={activePopoverCategory === 'all'}
+                                                        onClick={() => setPopoverCategory('all')}
+                                                        className={`text-[10px] px-2 py-0.5 rounded-full border font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                                            activePopoverCategory === 'all'
+                                                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                                                : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                                                        }`}
                                                     >
-                                                        <div className="flex items-center gap-1.5">
-                                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 flex-shrink-0">
-                                                                {DOMAIN_BADGE_LABELS[item.domain] || item.domain}
-                                                            </span>
-                                                            <span className="text-xs font-medium text-gray-800 truncate">
-                                                                {item.label}
-                                                            </span>
-                                                        </div>
-                                                        <p className="text-[11px] text-gray-400 truncate mt-0.5">
-                                                            {item.prompt}
-                                                        </p>
+                                                        すべて ({filteredPrompts.length})
                                                     </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => executePromptDirectly(item)}
-                                                        className="flex-shrink-0 p-1.5 text-xs text-gray-500 hover:text-indigo-600 hover:bg-white rounded-md border border-transparent hover:border-gray-200 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                                                        title="そのまま即座に実行"
-                                                        aria-label={`${item.label} を即座に実行`}
-                                                    >
-                                                        ▶
-                                                    </button>
+                                                    {popoverCategories.map((cat) => (
+                                                        <button
+                                                            key={cat.domain}
+                                                            type="button"
+                                                            role="tab"
+                                                            aria-selected={activePopoverCategory === cat.domain}
+                                                            onClick={() => setPopoverCategory(cat.domain)}
+                                                            className={`text-[10px] px-2 py-0.5 rounded-full border font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                                                                activePopoverCategory === cat.domain
+                                                                    ? 'bg-indigo-600 text-white border-indigo-600'
+                                                                    : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                                                            }`}
+                                                        >
+                                                            {cat.label} ({cat.count})
+                                                        </button>
+                                                    ))}
                                                 </div>
-                                            ))
-                                        )}
+                                            )}
+                                        </div>
+                                        <div className="flex-1 overflow-y-auto p-2 space-y-1 scrollbar-thin">
+                                            {displayedPopoverPrompts.length === 0 ? (
+                                                <div className="px-3 py-6 text-xs text-gray-500 text-center">
+                                                    該当する定型プロンプトがありません
+                                                </div>
+                                            ) : (
+                                                displayedPopoverPrompts.map((item, idx) => (
+                                                    <div
+                                                        key={`pop-${item.label}-${idx}`}
+                                                        className="flex items-center justify-between gap-1.5 p-1 rounded-lg hover:bg-indigo-50/70 transition-colors"
+                                                    >
+                                                        <button
+                                                            type="button"
+                                                            role="menuitem"
+                                                            onClick={() => handlePopulatePromptToInput(item)}
+                                                            className="flex-1 min-w-0 text-left px-2 py-1.5 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                            title={`クリックして入力欄へコピー: ${item.prompt}`}
+                                                        >
+                                                            <div className="flex items-center gap-1.5">
+                                                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 flex-shrink-0">
+                                                                    {DOMAIN_BADGE_LABELS[item.domain] || item.domain}
+                                                                </span>
+                                                                <span className="text-xs font-medium text-gray-800 truncate">
+                                                                    {item.label}
+                                                                </span>
+                                                            </div>
+                                                            <p className="text-[11px] text-gray-500 truncate mt-0.5">
+                                                                {item.prompt}
+                                                            </p>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => executePromptDirectly(item)}
+                                                            className="flex-shrink-0 p-1.5 text-xs text-gray-600 hover:text-indigo-600 hover:bg-white rounded-md border border-transparent hover:border-gray-200 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                                            title={isLoading ? `実行中のため入力欄へコピー: ${item.label}` : 'そのまま即座に実行'}
+                                                            aria-label={`${item.label} を即座に実行`}
+                                                        >
+                                                            ▶
+                                                        </button>
+                                                    </div>
+                                                ))
+                                            )}
+                                        </div>
                                     </div>
                                 )}
                             </div>
